@@ -1084,6 +1084,23 @@ pub fn is_private_ip(ip: IpAddr) -> bool {
             if let Some(mapped) = v6.to_ipv4_mapped() {
                 return is_private_ipv4(mapped);
             }
+            let segs = v6.segments();
+            // NAT64 well-known prefix 64:ff9b::/96 and local-use 64:ff9b:1::/48
+            if segs[0] == 0x0064
+                && segs[1] == 0xff9b
+                && ((segs[2] == 0 && segs[3] == 0 && segs[4] == 0 && segs[5] == 0)
+                    || segs[2] == 0x0001)
+            {
+                let oct = v6.octets();
+                let embedded = Ipv4Addr::new(oct[12], oct[13], oct[14], oct[15]);
+                return is_private_ipv4(embedded);
+            }
+            // 6to4 prefix 2002::/16 (RFC 3056)
+            if segs[0] == 0x2002 {
+                let oct = v6.octets();
+                let embedded = Ipv4Addr::new(oct[2], oct[3], oct[4], oct[5]);
+                return is_private_ipv4(embedded);
+            }
             v6.is_loopback()
                 || v6.is_unspecified()
                 || v6.is_unique_local()
@@ -1190,8 +1207,8 @@ mod tests {
             _: SubagentRequest,
             _: ProgressFn,
             _: CancellationToken,
-        ) -> Result<String, String> {
-            Ok(String::new())
+        ) -> Result<crate::tools::SubagentOutcome, String> {
+            Ok(crate::tools::SubagentOutcome::default())
         }
         async fn ask_user(&self, _: String, _: Vec<String>) -> Result<String, String> {
             Ok(String::new())
@@ -1782,5 +1799,26 @@ mod tests {
         );
         assert!(out.output.is_error);
         assert!(out.output.content.contains("not valid JSON"));
+    }
+
+    #[test]
+    fn blocks_ipv6_nat64_and_6to4_private_transition_addresses() {
+        for blocked in [
+            "64:ff9b::127.0.0.1",
+            "64:ff9b::10.0.0.1",
+            "64:ff9b:1::192.168.1.1",
+            "2002:7f00:0001::1",
+            "2002:0a00:0001::1",
+            "2002:c0a8:0101::1",
+            "0.0.0.1",
+        ] {
+            let ip: IpAddr = blocked.parse().unwrap();
+            assert!(is_private_ip(ip), "expected {blocked} to be blocked");
+        }
+        // Public IPv4 embedded in NAT64/6to4 stays allowed.
+        for allowed in ["64:ff9b::93.184.216.34", "2002:5db8:d822::1"] {
+            let ip: IpAddr = allowed.parse().unwrap();
+            assert!(!is_private_ip(ip), "expected {allowed} to be allowed");
+        }
     }
 }

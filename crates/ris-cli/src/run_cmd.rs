@@ -1,6 +1,6 @@
 //! Headless one-shot execution with plain-text or JSONL output.
 
-use futures::StreamExt;
+use futures_util::StreamExt;
 use ris_core::shared::EventSubscription;
 use ris_core::{AgentRuntime, RuntimeConfig};
 use ris_wire::*;
@@ -115,6 +115,7 @@ pub(crate) async fn run_local(
     let runtime = match ris_core::RuntimeBuilder::new(cfg)
         .tool_preset(preset)
         .interactive_questions(false)
+        .unattended(true)
         .build()
         .await
     {
@@ -182,7 +183,7 @@ pub(crate) async fn run_local(
             GoalStatus::Completed => 0,
             GoalStatus::Cancelled => 130,
             GoalStatus::BudgetExceeded | GoalStatus::MaxCycles => 3,
-            GoalStatus::Blocked | GoalStatus::Running => 1,
+            GoalStatus::Blocked | GoalStatus::Interrupted | GoalStatus::Running => 1,
         };
     }
 
@@ -444,7 +445,7 @@ pub(crate) async fn run_remote(
             GoalStatus::Completed => 0,
             GoalStatus::Cancelled => 130,
             GoalStatus::BudgetExceeded | GoalStatus::MaxCycles => 3,
-            GoalStatus::Blocked | GoalStatus::Running => 1,
+            GoalStatus::Blocked | GoalStatus::Interrupted | GoalStatus::Running => 1,
         };
     }
     let outcome = match client
@@ -527,7 +528,7 @@ async fn next_event(src: &mut Source<'_>) -> Option<AgentEvent> {
             sub.recv().await
         }
         Source::Remote(stream) => {
-            use futures::StreamExt;
+            use futures_util::StreamExt;
             match stream.next().await {
                 Some(Ok(ev)) => Some(ev),
                 Some(Err(_)) | None => None,

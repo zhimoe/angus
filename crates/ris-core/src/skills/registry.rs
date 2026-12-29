@@ -307,86 +307,212 @@ fn split_frontmatter(text: &str) -> (Option<&str>, &str) {
 }
 
 fn parse_frontmatter(front: Option<&str>) -> Option<FrontmatterFields> {
+    #[derive(Clone, Copy)]
+    enum BlockStyle {
+        Literal,
+        Folded,
+    }
+
     let mut fields = FrontmatterFields::default();
     let Some(front) = front.filter(|s| !s.trim().is_empty()) else {
         return Some(fields);
     };
-    if let Ok(doc) = serde_yaml::from_str::<serde_yaml::Mapping>(front) {
-        for (k, v) in doc {
-            let Some(k) = k.as_str() else { continue };
-            let key = k.to_ascii_lowercase();
-            match v {
-                serde_yaml::Value::String(s) => {
-                    fields.scalars.insert(key, s);
-                }
-                serde_yaml::Value::Bool(b) => {
-                    fields.scalars.insert(key, b.to_string());
-                }
-                serde_yaml::Value::Number(n) => {
-                    fields.scalars.insert(key, n.to_string());
-                }
-                serde_yaml::Value::Sequence(items) => {
-                    let list: Vec<String> = items
-                        .iter()
-                        .filter_map(|x| match x {
-                            serde_yaml::Value::String(s) => Some(s.trim().to_string()),
-                            serde_yaml::Value::Number(n) => Some(n.to_string()),
-                            serde_yaml::Value::Bool(b) => Some(b.to_string()),
-                            _ => None,
-                        })
-                        .filter(|s| !s.is_empty())
-                        .collect();
-                    fields.lists.insert(key, list);
-                }
-                _ => continue,
-            }
-        }
-        return Some(fields);
-    }
-    // Lenient fallback for frontmatter with unquoted colons (e.g. `description: Foo: bar`).
+
     let mut current_list_key: Option<String> = None;
-    let mut current_scalar_key: Option<String> = None;
+    let mut current_block: Option<(String, BlockStyle, Option<usize>, Vec<String>)> = None;
+
+    let flush_block = |block: &mut Option<(String, BlockStyle, Option<usize>, Vec<String>)>,
+                       fields: &mut FrontmatterFields| {
+        let Some((key, style, _, mut lines)) = block.take() else {
+            return;
+        };
+        while lines.last().is_some_and(|l| l.is_empty()) {
+            lines.pop();
+        }
+        let value = match style {
+            BlockStyle::Literal => lines.join("\n"),
+            BlockStyle::Folded => {
+                let mut out = String::new();
+                for (i, line) in lines.iter().enumerate() {
+                    if line.is_empty() {
+                        out.push('\n');
+                    } else {
+                        if i > 0 && !out.is_empty() && !out.ends_with('\n') {
+                            out.push(' ');
+                        }
+                        out.push_str(line);
+                    }
+                }
+                out
+            }
+        };
+        fields.scalars.insert(key, value);
+    };
+
     for raw_line in front.lines() {
-        let trimmed = raw_line.trim();
+        let line = raw_line.trim_end_matches('\r');
+        let trimmed = line.trim();
+
+        if let Some((_, _, base_indent, buf)) = &mut current_block {
+            if trimmed.is_empty() {
+                buf.push(String::new());
+                continue;
+            }
+            let indent = line.len() - line.trim_start_matches([' ', '\t']).len();
+            if indent > 0 {
+                let base = *base_indent.get_or_insert(indent);
+                let content = if indent >= base {
+                    &line[base..]
+                } else {
+                    trimmed
+                };
+                buf.push(content.to_string());
+                continue;
+            }
+            flush_block(&mut current_block, &mut fields);
+        }
+
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        if raw_line.starts_with(' ') || raw_line.starts_with('\t') {
-            if let Some(item) = trimmed.strip_prefix("- ")
-                && let Some(k) = &current_list_key
+
+        if let Some(k) = &current_list_key {
+            let is_indented = line.starts_with(' ') || line.starts_with('\t');
+            if let Some(item) = trimmed
+                .strip_prefix("- ")
+                .or_else(|| (trimmed == "-").then_some(""))
             {
-                let clean = item.trim().trim_matches('"').trim_matches('\'').to_string();
+                let clean = parse_yaml_scalar(item);
                 if !clean.is_empty() {
                     fields.lists.entry(k.clone()).or_default().push(clean);
                 }
                 continue;
             }
-            if let Some(k) = &current_scalar_key {
-                let entry = fields.scalars.entry(k.clone()).or_default();
-                if !entry.is_empty() {
-                    entry.push(' ');
-                }
-                entry.push_str(trimmed);
+            if is_indented {
                 continue;
             }
         }
         current_list_key = None;
-        current_scalar_key = None;
-        let Some((k, v)) = raw_line.split_once(':') else {
+
+        let Some((k, v)) = line.split_once(':') else {
             continue;
         };
-        let key = k.trim().to_ascii_lowercase();
+        let key = k.trim().trim_matches(['"', '\'']).to_ascii_lowercase();
+        if key.is_empty() {
+            continue;
+        }
         let val = v.trim();
-        if val.is_empty() {
+        if val.is_empty() || val.starts_with('#') {
             current_list_key = Some(key);
-        } else if matches!(val, "|" | ">" | "|-" | ">-") {
-            current_scalar_key = Some(key);
+        } else if matches!(val, "|" | "|-" | "|+") {
+            current_block = Some((key, BlockStyle::Literal, None, Vec::new()));
+        } else if matches!(val, ">" | ">-" | ">+") {
+            current_block = Some((key, BlockStyle::Folded, None, Vec::new()));
+        } else if let Some(list) = parse_yaml_flow_list(val) {
+            fields.lists.insert(key, list);
         } else {
-            let clean = val.trim_matches('"').trim_matches('\'').to_string();
-            fields.scalars.insert(key, clean);
+            fields.scalars.insert(key, parse_yaml_scalar(val));
         }
     }
+
+    flush_block(&mut current_block, &mut fields);
     Some(fields)
+}
+
+fn strip_yaml_inline_comment(s: &str) -> &str {
+    let bytes = s.as_bytes();
+    for i in 0..bytes.len() {
+        if bytes[i] == b'#' && (i == 0 || bytes[i - 1].is_ascii_whitespace()) {
+            return s[..i].trim_end();
+        }
+    }
+    s.trim_end()
+}
+
+fn parse_yaml_scalar(raw: &str) -> String {
+    let s = raw.trim();
+    if let Some(rest) = s.strip_prefix('"') {
+        let mut out = String::new();
+        let mut chars = rest.chars();
+        while let Some(ch) = chars.next() {
+            match ch {
+                '"' => return out,
+                '\\' => match chars.next() {
+                    Some('n') => out.push('\n'),
+                    Some('r') => out.push('\r'),
+                    Some('t') => out.push('\t'),
+                    Some('"') => out.push('"'),
+                    Some('\\') => out.push('\\'),
+                    Some(other) => {
+                        out.push('\\');
+                        out.push(other);
+                    }
+                    None => break,
+                },
+                _ => out.push(ch),
+            }
+        }
+        return out;
+    }
+    if let Some(rest) = s.strip_prefix('\'') {
+        let mut out = String::new();
+        let mut chars = rest.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if ch == '\'' {
+                if chars.peek() == Some(&'\'') {
+                    chars.next();
+                    out.push('\'');
+                } else {
+                    return out;
+                }
+            } else {
+                out.push(ch);
+            }
+        }
+        return out;
+    }
+    strip_yaml_inline_comment(s).to_string()
+}
+
+fn parse_yaml_flow_list(raw: &str) -> Option<Vec<String>> {
+    let trimmed = strip_yaml_inline_comment(raw.trim());
+    let inner = trimmed.strip_prefix('[')?.strip_suffix(']')?;
+    let mut items = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut escape = false;
+    for ch in inner.chars() {
+        if let Some(q) = quote {
+            cur.push(ch);
+            if q == '"' && escape {
+                escape = false;
+            } else if q == '"' && ch == '\\' {
+                escape = true;
+            } else if ch == q {
+                quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '"' | '\'' => {
+                quote = Some(ch);
+                cur.push(ch);
+            }
+            ',' => {
+                let item = parse_yaml_scalar(&cur);
+                if !item.is_empty() {
+                    items.push(item);
+                }
+                cur.clear();
+            }
+            _ => cur.push(ch),
+        }
+    }
+    let last = parse_yaml_scalar(&cur);
+    if !last.is_empty() {
+        items.push(last);
+    }
+    Some(items)
 }
 
 fn list_resources(skill_md: &Path) -> Vec<String> {
@@ -511,6 +637,32 @@ mod tests {
         assert_eq!(
             colon.allowed_tools.as_deref(),
             Some(&["Bash(git diff)".to_string(), "Read".to_string()][..])
+        );
+    }
+
+    #[test]
+    fn frontmatter_handles_quotes_comments_flow_lists_and_block_scalars() {
+        let ws = tempfile::tempdir().unwrap();
+        write(
+            &ws.path().join(".ris/skills/quoted/SKILL.md"),
+            "---\nname: \"quoted\" # trailing comment\ndescription: >-\n  First line\n  second line\nallowed-tools: [\"Bash(git status, -s)\", 'Read'] # tools\n---\nBody.\n",
+        );
+        write(
+            &ws.path().join(".ris/skills/literal/SKILL.md"),
+            "---\nname: 'it''s-literal'\ndescription: |\n  Line 1\n  Line 2\nallowed-tools:\n- read\n- edit\n---\nBody.\n",
+        );
+        let reg = SkillRegistry::discover(ws.path(), None, &[]);
+        let quoted = reg.get("quoted").expect("quoted skill parsed");
+        assert_eq!(quoted.description, "First line second line");
+        assert_eq!(
+            quoted.allowed_tools.as_deref(),
+            Some(&["Bash(git status, -s)".to_string(), "Read".to_string()][..])
+        );
+        let literal = reg.get("it's-literal").expect("literal skill parsed");
+        assert_eq!(literal.description, "Line 1\nLine 2");
+        assert_eq!(
+            literal.allowed_tools.as_deref(),
+            Some(&["read".to_string(), "edit".to_string()][..])
         );
     }
 }

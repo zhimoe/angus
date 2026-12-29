@@ -330,6 +330,7 @@ impl Tool for ShellTool {
                     images: Vec::new(),
                 },
                 mutations: Vec::new(),
+                tainted: false,
             });
         }
 
@@ -411,6 +412,7 @@ impl Tool for ShellTool {
                 images: Vec::new(),
             },
             mutations: Vec::new(),
+            tainted: false,
         })
     }
 }
@@ -698,8 +700,8 @@ mod tests {
             _: SubagentRequest,
             _: ProgressFn,
             _: CancellationToken,
-        ) -> Result<String, String> {
-            Ok(String::new())
+        ) -> Result<crate::tools::SubagentOutcome, String> {
+            Ok(crate::tools::SubagentOutcome::default())
         }
         async fn ask_user(&self, _: String, _: Vec<String>) -> Result<String, String> {
             Ok(String::new())

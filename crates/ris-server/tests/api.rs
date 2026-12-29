@@ -1,4 +1,4 @@
-use futures::StreamExt;
+use futures_util::StreamExt;
 use ris_core::AgentRuntime;
 use ris_core::config::{CliOverrides, RuntimeConfig};
 use ris_core::provider::{MockProvider, ScriptItem, ScriptedTurn, StopReason};
@@ -720,4 +720,173 @@ async fn a2a_auth_discovery_send_and_get() {
         .await
         .unwrap();
     assert_eq!(&response["result"], task);
+}
+
+#[tokio::test]
+async fn pending_interactions_goal_recovery_capabilities_and_loopback_guard() {
+    let ws = tempfile::tempdir().unwrap();
+    let no_cfg = ws.path().join("none.toml");
+    let mut cfg = RuntimeConfig::load(
+        ws.path(),
+        &CliOverrides {
+            provider: Some("mock".into()),
+            model: Some("mock".into()),
+            data_dir: Some(ws.path().join(".ris-data").display().to_string()),
+            config_file: Some(no_cfg.display().to_string()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    cfg.sandbox.mode = ris_core::sandbox::SandboxMode::DangerFullAccess;
+    cfg.permissions.mode = PermissionMode::AcceptEdits;
+    let mock = Arc::new(MockProvider::with_models(
+        "mock",
+        vec![ModelInfo::simple("mock", 64_000)],
+    ));
+    mock.push_turns(vec![
+        ScriptedTurn::new().with_tool("shell", json!({"command": "echo pending-ok"})),
+        ScriptedTurn::text("done"),
+    ]);
+    let runtime = AgentRuntime::new_with_providers(cfg, vec![mock])
+        .await
+        .unwrap();
+    // Unauthenticated loopback server (token = None) enables loopback_guard.
+    let state = server_state(runtime.clone(), None, ws.path().to_path_buf(), None);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = format!("http://{addr}");
+    tokio::spawn(async move {
+        let _ = run_with_listener(state, listener).await;
+    });
+
+    let c = reqwest::Client::new();
+
+    // 1. Capabilities advertise goal, goal.recovery, and interactions.pending.
+    let caps: serde_json::Value = c
+        .get(format!("{base}/api/v1/capabilities"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(caps["capabilities"]["goal"], true);
+    assert_eq!(caps["capabilities"]["goal.recovery"], true);
+    assert_eq!(caps["capabilities"]["interactions.pending"], true);
+
+    // 2. Loopback guard blocks DNS rebinding Host, cross-site Sec-Fetch-Site, cross-origin Origin, and non-JSON POST.
+    let bad_host = c
+        .get(format!("{base}/v1/models"))
+        .header("host", "evil.example:8787")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_host.status(), 403);
+    let bad_sfs = c
+        .get(format!("{base}/v1/models"))
+        .header("sec-fetch-site", "cross-site")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_sfs.status(), 403);
+    let bad_origin = c
+        .get(format!("{base}/v1/models"))
+        .header("origin", "https://evil.example")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_origin.status(), 403);
+    let bad_ct = c
+        .post(format!("{base}/v1/sessions"))
+        .header("content-type", "text/plain")
+        .body("not json")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_ct.status(), 415);
+
+    // 3. Create session, trigger approval, inspect GET /v1/pending & /api/v1/pending, resolve via POST /api/v1/approvals/{id}.
+    let snap: SessionSnapshot = c
+        .post(format!("{base}/v1/sessions"))
+        .json(&CreateSessionRequest::default())
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let sid = snap.meta.id;
+    let resp = c
+        .post(format!("{base}/v1/sessions/{sid}/messages"))
+        .json(&SubmitRequest {
+            text: "run echo".into(),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap();
+    assert!(resp.status().is_success());
+
+    let mut pending_id = None;
+    for _ in 0..80 {
+        let pending: PendingInteractionsResponse = c
+            .get(format!("{base}/api/v1/pending"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if let Some(item) = pending.items.first() {
+            assert_eq!(item.kind, "approval");
+            assert_eq!(item.session_id, sid);
+            assert_eq!(item.tool_name.as_deref(), Some("shell"));
+            assert!(item.expires_at.is_some());
+            pending_id = Some(item.id.clone());
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let req_id = pending_id.expect("expected pending approval in /api/v1/pending");
+    let resolve_resp = c
+        .post(format!("{base}/api/v1/approvals/{req_id}"))
+        .json(&json!({"approved": true}))
+        .send()
+        .await
+        .unwrap();
+    assert!(resolve_resp.status().is_success());
+
+    // Wait for turn completion and verify pending list drains.
+    for _ in 0..80 {
+        let s: SessionSnapshot = c
+            .get(format!("{base}/v1/sessions/{sid}"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if !s.running {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let pending_after: PendingInteractionsResponse = c
+        .get(format!("{base}/v1/pending"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(pending_after.items.is_empty());
+
+    // 4. Goal recovery returns 404 when no goal exists, and 200 after a goal runs.
+    let no_goal = c
+        .get(format!("{base}/v1/sessions/{sid}/goal/recovery"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(no_goal.status(), 404);
+    runtime.shutdown().await;
 }

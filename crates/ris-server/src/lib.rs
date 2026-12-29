@@ -15,7 +15,7 @@ use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, patch, post};
 use axum::{Json, Router};
-use futures::Stream;
+use futures_util::Stream;
 use ris_core::{AgentRuntime, RuntimeError};
 use ris_wire::*;
 use serde::Deserialize;
@@ -25,7 +25,6 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
-use tokio_stream::wrappers::ReceiverStream;
 use tower_http::cors::CorsLayer;
 
 const WEB_UI: &str = include_str!("web/index.html");
@@ -97,6 +96,144 @@ fn ct_eq(a: &str, b: &str) -> bool {
     diff == 0
 }
 
+fn is_loopback_host_header(hostport: &str) -> bool {
+    let trimmed = hostport.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let host = if let Some(rest) = trimmed.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else if let Some((h, port)) = trimmed.rsplit_once(':')
+        && !h.contains(':')
+        && port.chars().all(|c| c.is_ascii_digit())
+    {
+        h
+    } else {
+        trimmed
+    };
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    host.parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
+}
+
+fn check_loopback_guard(state: &ServerState, req: &axum::extract::Request) -> Option<Response> {
+    if state.token.is_some() {
+        return None;
+    }
+    let host_hdr = req
+        .headers()
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(host) = host_hdr
+        && !is_loopback_host_header(host)
+    {
+        return Some(
+            (
+                StatusCode::FORBIDDEN,
+                Json(ErrorResponse {
+                    error: "forbidden host".into(),
+                    code: Some("forbidden_host".into()),
+                }),
+            )
+                .into_response(),
+        );
+    }
+    if let Some(sfs) = req
+        .headers()
+        .get("sec-fetch-site")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        && sfs != "same-origin"
+        && sfs != "none"
+    {
+        return Some(
+            (
+                StatusCode::FORBIDDEN,
+                Json(ErrorResponse {
+                    error: "cross-origin request rejected".into(),
+                    code: Some("cross_origin".into()),
+                }),
+            )
+                .into_response(),
+        );
+    }
+    if let Some(raw_origin) = req
+        .headers()
+        .get(header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let allowed_cors = state
+            .cors_origin
+            .as_deref()
+            .is_some_and(|allowed| allowed.eq_ignore_ascii_case(raw_origin));
+        if !allowed_cors {
+            let origin_ok = raw_origin.parse::<axum::http::Uri>().ok().is_some_and(|u| {
+                matches!(u.scheme_str(), Some("http" | "https"))
+                    && u.authority().is_some_and(|auth| {
+                        let origin_host = auth.as_str();
+                        match host_hdr {
+                            Some(req_host) => origin_host.eq_ignore_ascii_case(req_host),
+                            None => is_loopback_host_header(origin_host),
+                        }
+                    })
+            });
+            if !origin_ok {
+                return Some(
+                    (
+                        StatusCode::FORBIDDEN,
+                        Json(ErrorResponse {
+                            error: "cross-origin request rejected".into(),
+                            code: Some("cross_origin".into()),
+                        }),
+                    )
+                        .into_response(),
+                );
+            }
+        }
+    }
+    if matches!(*req.method(), Method::POST | Method::PUT | Method::PATCH)
+        && let Some(ct) = req
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        let media_type = ct
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        let is_artifact_upload = req.uri().path().ends_with("/artifacts");
+        let ok = if is_artifact_upload {
+            media_type != "application/x-www-form-urlencoded"
+        } else {
+            media_type == "application/json" || media_type.ends_with("+json")
+        };
+        if !ok {
+            return Some(
+                (
+                    StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                    Json(ErrorResponse {
+                        error: "Content-Type must be application/json".into(),
+                        code: Some("unsupported_media_type".into()),
+                    }),
+                )
+                    .into_response(),
+            );
+        }
+    }
+    None
+}
+
 async fn auth_middleware(
     State(state): State<Arc<ServerState>>,
     req: axum::extract::Request,
@@ -118,7 +255,9 @@ async fn auth_middleware(
 
     let path = req.uri().path();
     let needs_auth = path.starts_with("/v1/") || path.starts_with("/api/v1/") || path == "/metrics";
-    let mut resp = if let Some(token) = &state.token
+    let mut resp = if let Some(guard_resp) = check_loopback_guard(&state, &req) {
+        guard_resp
+    } else if let Some(token) = &state.token
         && needs_auth
     {
         let provided = req
@@ -170,6 +309,10 @@ pub fn build_router_with_a2a(state: Arc<ServerState>, base: Option<&str>) -> Rou
         .route("/readyz", get(ready))
         .route("/metrics", get(get_metrics))
         .route("/v1/models", get(get_models))
+        .route("/v1/capabilities", get(compat_mote::capabilities))
+        .route("/v1/pending", get(list_pending))
+        .route("/v1/approvals/{request_id}", post(approve_by_id))
+        .route("/v1/asks/{request_id}", post(answer_question_by_id))
         .route("/v1/diagnostics", get(get_diagnostics))
         .route("/v1/skills", get(list_skills))
         .route("/v1/mcp", get(list_mcp))
@@ -203,6 +346,8 @@ pub fn build_router_with_a2a(state: Arc<ServerState>, base: Option<&str>) -> Rou
             "/v1/sessions/{id}/goal",
             get(get_goal).post(start_goal).delete(stop_goal),
         )
+        .route("/v1/sessions/{id}/goal/recovery", get(get_goal_recovery))
+        .route("/v1/sessions/{id}/goal/stop", post(stop_goal))
         .route(
             "/v1/sessions/{id}/queue",
             get(get_queue).delete(clear_queue),
@@ -847,7 +992,9 @@ async fn session_events(
         }
     });
 
-    let stream = ReceiverStream::new(rx);
+    let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|item| (item, rx))
+    });
     Ok(Sse::new(stream).keep_alive(
         KeepAlive::new()
             .interval(Duration::from_secs(15))
@@ -954,6 +1101,38 @@ pub(crate) async fn get_queue(
     Ok(Json(snap.queue))
 }
 
+pub(crate) async fn list_pending(
+    State(state): State<Arc<ServerState>>,
+) -> Json<PendingInteractionsResponse> {
+    Json(PendingInteractionsResponse {
+        items: state.runtime.list_pending_interactions(),
+    })
+}
+
+pub(crate) async fn approve_by_id(
+    State(state): State<Arc<ServerState>>,
+    Path(request_id): Path<String>,
+    Json(body): Json<ChoiceBody>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let sid = state
+        .runtime
+        .resolve_approval_by_id(RequestId::from(request_id), body.choice)
+        .await?;
+    Ok(Json(json!({"ok": true, "session_id": sid})))
+}
+
+pub(crate) async fn answer_question_by_id(
+    State(state): State<Arc<ServerState>>,
+    Path(request_id): Path<String>,
+    Json(body): Json<AnswerBody>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let sid = state
+        .runtime
+        .resolve_question_by_id(RequestId::from(request_id), body.answer)
+        .await?;
+    Ok(Json(json!({"ok": true, "session_id": sid})))
+}
+
 pub(crate) async fn get_goal(
     State(state): State<Arc<ServerState>>,
     Path(id): Path<String>,
@@ -961,6 +1140,19 @@ pub(crate) async fn get_goal(
     let sid = parse_session_id(&id)?;
     let _ = state.runtime.snapshot(&sid).await?;
     Ok(Json(json!({"goal": state.runtime.goal_status(&sid)})))
+}
+
+pub(crate) async fn get_goal_recovery(
+    State(state): State<Arc<ServerState>>,
+    Path(id): Path<String>,
+) -> Result<Json<GoalRecoveryReport>, ApiError> {
+    let sid = parse_session_id(&id)?;
+    let Some(report) = state.runtime.goal_recovery(&sid).await? else {
+        return Err(ApiError::NotFound(format!(
+            "no goal checkpoint for session {sid}"
+        )));
+    };
+    Ok(Json(report))
 }
 
 pub(crate) async fn start_goal(

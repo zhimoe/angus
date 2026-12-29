@@ -80,6 +80,9 @@ pub struct HostOptions {
     pub enable_git_context: bool,
     pub include_workspace_env: bool,
     pub interactive_questions: bool,
+    /// When true (headless CLI, HTTP API), apply `DEFAULT_UNATTENDED_TURN_TIMEOUT_SEC`
+    /// if `agent.turn_timeout_sec == 0`.
+    pub unattended: bool,
     pub sandbox_override: Option<Arc<dyn crate::sandbox::Sandbox>>,
     pub event_hook: Option<EventHook>,
     pub artifact_quota_bytes: u64,
@@ -107,6 +110,7 @@ impl HostOptions {
             enable_git_context: matches!(preset, ToolPreset::Coding),
             include_workspace_env: workspace_like,
             interactive_questions: true,
+            unattended: false,
             sandbox_override: None,
             event_hook: None,
             artifact_quota_bytes: DEFAULT_ARTIFACT_QUOTA_BYTES,
@@ -159,17 +163,24 @@ impl RuntimeBuilder {
         let prev_sandbox = self.host.sandbox_override.take();
         let prev_hook = self.host.event_hook.take();
         let prev_interactive = self.host.interactive_questions;
+        let prev_unattended = self.host.unattended;
         self.host = HostOptions::for_preset(preset);
         self.host.system_prompt_override = prev_prompt;
         self.host.extra_instructions = prev_extra;
         self.host.sandbox_override = prev_sandbox;
         self.host.event_hook = prev_hook;
         self.host.interactive_questions = prev_interactive;
+        self.host.unattended = prev_unattended;
         self
     }
 
     pub fn interactive_questions(mut self, enabled: bool) -> Self {
         self.host.interactive_questions = enabled;
+        self
+    }
+
+    pub fn unattended(mut self, enabled: bool) -> Self {
+        self.host.unattended = enabled;
         self
     }
 
@@ -1457,6 +1468,175 @@ impl AgentRuntime {
             .await
     }
 
+    /// List all pending approvals and questions across resident sessions,
+    /// sorted by `(created_at, id)`.
+    pub fn list_pending_interactions(&self) -> Vec<PendingInteraction> {
+        let handles: Vec<Arc<SessionHandle>> = {
+            let guard = self.sessions.lock().unwrap();
+            guard.values().map(|s| s.handle.clone()).collect()
+        };
+        let mut items = Vec::new();
+        for h in handles {
+            let st = h.shared.state.lock().unwrap();
+            let workspace = st.meta.cwd.clone();
+            let session_id = st.meta.id.clone();
+            let parent_session_id = st.meta.parent.clone();
+            let session_title = if st.meta.title.trim().is_empty() {
+                None
+            } else {
+                Some(st.meta.title.clone())
+            };
+            let active_turn_id = st
+                .runs
+                .iter()
+                .rev()
+                .find(|r| !r.status.is_terminal())
+                .map(|r| r.turn_id.clone());
+            for req in &st.pending_approvals {
+                let turn_id = st
+                    .interactions
+                    .iter()
+                    .rev()
+                    .find(|i| i.request_id == req.request_id)
+                    .map(|i| i.turn_id.clone())
+                    .or_else(|| active_turn_id.clone());
+                items.push(PendingInteraction {
+                    id: req.request_id.clone(),
+                    kind: "approval".into(),
+                    workspace: workspace.clone(),
+                    session_id: session_id.clone(),
+                    parent_session_id: parent_session_id.clone(),
+                    session_title: session_title.clone(),
+                    turn_id,
+                    tool_name: Some(req.tool.clone()),
+                    summary: Some(req.summary.clone()),
+                    reason: req.provenance.detail.clone(),
+                    preview: req.preview.clone(),
+                    arguments: Some(req.arguments.clone()),
+                    question: None,
+                    options: Vec::new(),
+                    created_at: req.created_at.unwrap_or(st.last_activity_ms),
+                    expires_at: req.expires_at,
+                });
+            }
+            for req in &st.pending_questions {
+                let turn_id = st
+                    .interactions
+                    .iter()
+                    .rev()
+                    .find(|i| i.request_id == req.request_id)
+                    .map(|i| i.turn_id.clone())
+                    .or_else(|| active_turn_id.clone());
+                items.push(PendingInteraction {
+                    id: req.request_id.clone(),
+                    kind: "question".into(),
+                    workspace: workspace.clone(),
+                    session_id: session_id.clone(),
+                    parent_session_id: parent_session_id.clone(),
+                    session_title: session_title.clone(),
+                    turn_id,
+                    tool_name: None,
+                    summary: None,
+                    reason: None,
+                    preview: None,
+                    arguments: None,
+                    question: Some(req.question.clone()),
+                    options: req.options.clone(),
+                    created_at: req.created_at.unwrap_or(st.last_activity_ms),
+                    expires_at: req.expires_at,
+                });
+            }
+        }
+        items.sort_by(|a, b| {
+            a.created_at
+                .cmp(&b.created_at)
+                .then_with(|| a.id.0.cmp(&b.id.0))
+        });
+        items
+    }
+
+    /// Resolve a pending approval by `request_id` without requiring the caller
+    /// to pass the owning session ID.
+    pub async fn resolve_approval_by_id(
+        &self,
+        request_id: RequestId,
+        choice: ApprovalChoice,
+    ) -> Result<SessionId, RuntimeError> {
+        let handles: Vec<Arc<SessionHandle>> = {
+            let guard = self.sessions.lock().unwrap();
+            guard.values().map(|s| s.handle.clone()).collect()
+        };
+        let mut issued_owner: Option<Arc<SessionHandle>> = None;
+        for h in handles {
+            let is_pending = h
+                .shared
+                .state
+                .lock()
+                .unwrap()
+                .pending_approvals
+                .iter()
+                .any(|r| r.request_id == request_id);
+            if is_pending {
+                let sid = h.shared.session_id();
+                h.approve(request_id, choice).await?;
+                return Ok(sid);
+            }
+            if issued_owner.is_none() && h.shared.approval_was_issued(&request_id) {
+                issued_owner = Some(h);
+            }
+        }
+        if issued_owner.is_some() {
+            Err(RuntimeError::Conflict(format!(
+                "approval request {request_id} is no longer pending (already resolved, cancelled or expired)"
+            )))
+        } else {
+            Err(RuntimeError::NotFound(format!(
+                "approval request {request_id}"
+            )))
+        }
+    }
+
+    /// Resolve a pending user question by `request_id` without requiring the
+    /// caller to pass the owning session ID.
+    pub async fn resolve_question_by_id(
+        &self,
+        request_id: RequestId,
+        answer: String,
+    ) -> Result<SessionId, RuntimeError> {
+        let handles: Vec<Arc<SessionHandle>> = {
+            let guard = self.sessions.lock().unwrap();
+            guard.values().map(|s| s.handle.clone()).collect()
+        };
+        let mut issued_owner: Option<Arc<SessionHandle>> = None;
+        for h in handles {
+            let is_pending = h
+                .shared
+                .state
+                .lock()
+                .unwrap()
+                .pending_questions
+                .iter()
+                .any(|r| r.request_id == request_id);
+            if is_pending {
+                let sid = h.shared.session_id();
+                h.answer_question(request_id, answer).await?;
+                return Ok(sid);
+            }
+            if issued_owner.is_none() && h.shared.question_was_issued(&request_id) {
+                issued_owner = Some(h);
+            }
+        }
+        if issued_owner.is_some() {
+            Err(RuntimeError::Conflict(format!(
+                "question request {request_id} is no longer pending (already answered, cancelled or expired)"
+            )))
+        } else {
+            Err(RuntimeError::NotFound(format!(
+                "question request {request_id}"
+            )))
+        }
+    }
+
     pub async fn set_mode(&self, id: &SessionId, mode: PermissionMode) -> Result<(), RuntimeError> {
         self.load_session(id).await?.set_mode(mode).await
     }
@@ -1552,8 +1732,10 @@ impl AgentRuntime {
         id: &SessionId,
         spec: GoalSpec,
     ) -> Result<GoalState, RuntimeError> {
-        let _ = self.load_session(id).await?;
-        let (initial, cancel) = self.inner.goals.begin(id, &spec)?;
+        let h = self.load_session(id).await?;
+        let base_commit =
+            crate::goal::read_git_output(&h.shared.workspace(), &["rev-parse", "HEAD"]).await;
+        let (initial, cancel) = self.inner.goals.begin(id, &spec, base_commit)?;
         let rt = self.clone();
         let sid = id.clone();
         let state_out = initial.clone();
@@ -1569,9 +1751,19 @@ impl AgentRuntime {
         id: &SessionId,
         spec: GoalSpec,
     ) -> Result<GoalState, RuntimeError> {
-        let _ = self.load_session(id).await?;
-        let (initial, cancel) = self.inner.goals.begin(id, &spec)?;
+        let h = self.load_session(id).await?;
+        let base_commit =
+            crate::goal::read_git_output(&h.shared.workspace(), &["rev-parse", "HEAD"]).await;
+        let (initial, cancel) = self.inner.goals.begin(id, &spec, base_commit)?;
         Ok(crate::goal::run_goal_loop(self.clone(), id.clone(), spec, initial, cancel).await)
+    }
+
+    /// Perform a read-only workspace recovery site check for the session's persisted goal.
+    pub async fn goal_recovery(
+        self: &Arc<Self>,
+        id: &SessionId,
+    ) -> Result<Option<GoalRecoveryReport>, RuntimeError> {
+        crate::goal::goal_recovery(self, id).await
     }
 
     /// Return the active or most recent goal state for a session.
@@ -2243,6 +2435,7 @@ async fn spawn_actor(
         git_branch: branch,
         file_state_cache,
         bg_shells,
+        subagent_sem: Arc::new(tokio::sync::Semaphore::new(4)),
         auto_deny_approvals: false,
         mode_gate: tokio::sync::Mutex::new(()),
         policy_version: std::sync::atomic::AtomicU64::new(0),
@@ -2477,6 +2670,20 @@ fn spawn_turn_task(
 ) -> ActiveTurn {
     let cancel = CancellationToken::new();
     let mut control = TurnControl::new(shared.clone(), turn_id.clone(), cancel.clone(), 0);
+    if shared.inner.host.unattended && shared.inner.config.agent.turn_timeout_sec == 0 {
+        control.timeout_secs = Some(shared.inner.config.agent.unattended_turn_timeout_sec());
+    }
+    if shared.inner.goals.is_running(&shared.session_id()) {
+        // Keep `/goal` cycles finite even when `agent.max_steps == 0` (unlimited)
+        // so the outer verification gate and recovery loop can evaluate progress.
+        let cfg_steps = shared.inner.config.agent.max_steps;
+        let goal_steps = if cfg_steps == 0 {
+            120
+        } else {
+            cfg_steps.max(120)
+        };
+        control.max_steps_override = Some(goal_steps);
+    }
     if let Some(ref schema) = output_schema {
         let schema_str = serde_json::to_string_pretty(schema).unwrap_or_default();
         control.system_note = Some(format!(
@@ -2510,6 +2717,7 @@ fn spawn_turn_task(
                     model_rounds: 0,
                     tool_calls: 0,
                     cache_hit_tokens: 0,
+                    tainted: false,
                 };
             }
             p = slots.acquire_owned() => match p {
@@ -2663,6 +2871,7 @@ fn turn_completed_payload(report: &TurnReport) -> EventPayload {
         model_rounds: report.model_rounds,
         tool_calls: report.tool_calls,
         cache_hit_tokens: report.cache_hit_tokens,
+        tainted: report.tainted,
     })
 }
 

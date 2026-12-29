@@ -807,9 +807,10 @@ impl Tool for ReadTool {
         let offset = args.offset.unwrap_or(1).max(1);
         let limit = args.limit.unwrap_or(MAX_READ_LINES).clamp(1, 5000);
         if offset > total {
-            return Err(ToolError::Failed(format!(
-                "offset {offset} is past the end of `{rel}` ({total} lines)"
-            )));
+            return Ok(ToolOutcome::ok(
+                format!("(offset {offset} is past the end of `{rel}`; file has {total} lines)"),
+                presentation.with_summary(format!("past EOF ({total} lines)")),
+            ));
         }
         let start = offset - 1;
         let mut out = String::new();
@@ -1496,7 +1497,7 @@ impl Tool for LsTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "ls".into(),
-            description: "List files and directories under a path, respecting .gitignore. Directories are shown with a trailing slash.".into(),
+            description: "List files and directories under a path (in the workspace, loaded skills, or session spill files), respecting .gitignore. Directories are shown with a trailing slash.".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -1523,8 +1524,12 @@ impl Tool for LsTool {
 
     async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolOutcome, ToolError> {
         let args: LsArgs = parse_args(&args)?;
-        let (dir, rel) =
-            resolve_workspace_path(&ctx.workspace, args.path.as_deref().unwrap_or("."))?;
+        let (dir, rel) = resolve_grep_path(ctx, args.path.as_deref().unwrap_or("."))?;
+        if rel != "." && is_sensitive_search_rel_path(&rel) {
+            return Err(ToolError::Failed(format!(
+                "reading `{rel}` denied by security policy"
+            )));
+        }
         if !dir.is_dir() {
             return Err(ToolError::Failed(format!("`{rel}` is not a directory")));
         }
@@ -1572,6 +1577,27 @@ impl Tool for LsTool {
 // ---------------------------------------------------------------------------
 // glob
 // ---------------------------------------------------------------------------
+
+/// Returns true when a workspace-relative path points inside a sensitive
+/// credential directory or file (e.g. when a workspace is `$HOME` or contains
+/// credential material such as `.ssh`, `.aws`, `.gnupg`, `.kube`, `.netrc`,
+/// `.ris/auth.json`, or `.config/ris/auth.json`).
+fn is_sensitive_search_rel_path(rel: &str) -> bool {
+    let norm = rel.replace('\\', "/");
+    let trimmed = norm.trim_start_matches("./").trim_matches('/');
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let first = lower.split('/').next().unwrap_or("");
+    if matches!(first, ".ssh" | ".aws" | ".gnupg" | ".kube" | ".netrc") {
+        return true;
+    }
+    lower == ".ris/auth.json"
+        || lower == ".config/ris/auth.json"
+        || lower.ends_with("/.ris/auth.json")
+        || lower.ends_with("/.config/ris/auth.json")
+}
 
 pub struct GlobTool;
 
@@ -1624,8 +1650,12 @@ impl Tool for GlobTool {
 
     async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolOutcome, ToolError> {
         let args: GlobArgs = parse_args(&args)?;
-        let (dir, rel) =
-            resolve_workspace_path(&ctx.workspace, args.path.as_deref().unwrap_or("."))?;
+        let (dir, rel) = resolve_grep_path(ctx, args.path.as_deref().unwrap_or("."))?;
+        if rel != "." && is_sensitive_search_rel_path(&rel) {
+            return Err(ToolError::Failed(format!(
+                "reading `{rel}` denied by security policy"
+            )));
+        }
         if !dir.is_dir() {
             return Err(ToolError::Failed(format!("`{rel}` is not a directory")));
         }
@@ -1645,6 +1675,14 @@ impl Tool for GlobTool {
                 continue;
             };
             let rel_match = r.to_string_lossy().replace('\\', "/");
+            let ws_rel = if rel == "." {
+                rel_match.clone()
+            } else {
+                format!("{rel}/{rel_match}")
+            };
+            if is_sensitive_search_rel_path(&ws_rel) {
+                continue;
+            }
             if matcher.is_match(&rel_match) {
                 let mtime = entry
                     .metadata()
@@ -1734,13 +1772,37 @@ impl Tool for GrepTool {
     async fn execute(&self, args: Value, ctx: &ToolContext) -> Result<ToolOutcome, ToolError> {
         let args: GrepArgs = parse_args(&args)?;
         let (base, rel_base) = resolve_grep_path(ctx, args.path.as_deref().unwrap_or("."))?;
+        let is_spill = ctx
+            .spill_dir
+            .as_ref()
+            .and_then(|d| d.canonicalize().ok())
+            .is_some_and(|sd| base.starts_with(sd));
+        if !is_spill && rel_base != "." && is_sensitive_search_rel_path(&rel_base) {
+            return Err(ToolError::Failed(format!(
+                "reading `{rel_base}` denied by security policy"
+            )));
+        }
         if !base.exists() {
             return Err(ToolError::Failed(format!("path not found: `{rel_base}`")));
         }
         let re = RegexBuilder::new(&args.pattern)
             .case_insensitive(args.case_insensitive.unwrap_or(false))
             .build()
-            .map_err(|e| ToolError::InvalidArgs(format!("invalid regex: {e}")))?;
+            .map_err(|e| {
+                let mut msg = format!("invalid regex: {e}");
+                if args.pattern.contains("(?=")
+                    || args.pattern.contains("(?!")
+                    || args.pattern.contains("(?<=")
+                    || args.pattern.contains("(?<!")
+                    || args.pattern.contains("\\1")
+                    || args.pattern.contains("\\2")
+                {
+                    msg.push_str(
+                        " [hint: Rust regex does not support look-around (?=)/(?!) or backreferences; simplify the pattern or filter results in a follow-up step]",
+                    );
+                }
+                ToolError::InvalidArgs(msg)
+            })?;
         let file_glob = match &args.glob {
             Some(g) if !g.trim().is_empty() => Some(compile_glob(g.trim())?),
             _ => None,
@@ -1824,6 +1886,16 @@ impl Tool for GrepTool {
                     continue;
                 };
                 let display = r.to_string_lossy().replace('\\', "/");
+                if !is_spill {
+                    let ws_rel = if rel_base == "." {
+                        display.clone()
+                    } else {
+                        format!("{rel_base}/{display}")
+                    };
+                    if is_sensitive_search_rel_path(&ws_rel) {
+                        continue;
+                    }
+                }
                 if !search_file(
                     p,
                     display,
@@ -1882,8 +1954,8 @@ mod tests {
             _req: SubagentRequest,
             _p: ProgressFn,
             _c: CancellationToken,
-        ) -> Result<String, String> {
-            Ok(String::new())
+        ) -> Result<crate::tools::SubagentOutcome, String> {
+            Ok(crate::tools::SubagentOutcome::default())
         }
         async fn ask_user(&self, _q: String, _o: Vec<String>) -> Result<String, String> {
             Ok(String::new())
@@ -2462,5 +2534,85 @@ mod tests {
             std::fs::read_to_string(ws.path().join("crlf.txt")).unwrap(),
             "first\r\nchanged\r\n"
         );
+    }
+
+    #[tokio::test]
+    async fn glob_and_grep_block_sensitive_credential_paths() {
+        let ws = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(ws.path().join(".ssh")).unwrap();
+        std::fs::write(ws.path().join(".ssh/id_rsa"), "PRIVATE_KEY_SECRET\n").unwrap();
+        std::fs::write(ws.path().join("ok.txt"), "PRIVATE_KEY_SECRET_PUBLIC\n").unwrap();
+        let c = ctx(ws.path());
+
+        let glob_out = GlobTool
+            .execute(json!({"pattern": "**/*"}), &c)
+            .await
+            .unwrap();
+        assert!(
+            !glob_out.output.content.contains("id_rsa"),
+            "{}",
+            glob_out.output.content
+        );
+        assert!(glob_out.output.content.contains("ok.txt"));
+
+        assert!(
+            GlobTool
+                .execute(json!({"pattern": "*", "path": ".ssh"}), &c)
+                .await
+                .is_err()
+        );
+
+        let grep_out = GrepTool
+            .execute(json!({"pattern": "PRIVATE_KEY_SECRET"}), &c)
+            .await
+            .unwrap();
+        assert!(
+            !grep_out.output.content.contains("id_rsa"),
+            "{}",
+            grep_out.output.content
+        );
+        assert!(grep_out.output.content.contains("ok.txt"));
+
+        assert!(
+            GrepTool
+                .execute(json!({"pattern": "PRIVATE", "path": ".ssh/id_rsa"}), &c)
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn ls_allows_loaded_skill_dir_and_read_past_eof_is_graceful() {
+        let ws = tempfile::tempdir().unwrap();
+        let skill_root = tempfile::tempdir().unwrap();
+        let skill_dir = skill_root.path().join("demo-skill");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: demo-skill\ndescription: demo\n---\n# skill\n",
+        )
+        .unwrap();
+        std::fs::write(skill_dir.join("notes.txt"), "hello\n").unwrap();
+        std::fs::write(ws.path().join("short.txt"), "one\ntwo\n").unwrap();
+
+        let mut c = ctx(ws.path());
+        c.skills = std::sync::Arc::new(SkillRegistry::from_roots(&[(
+            skill_root.path().to_path_buf(),
+            crate::skills::SkillSource::User,
+        )]));
+
+        let ls_out = LsTool
+            .execute(json!({"path": skill_dir.to_string_lossy()}), &c)
+            .await
+            .unwrap();
+        assert!(ls_out.output.content.contains("SKILL.md"));
+        assert!(ls_out.output.content.contains("notes.txt"));
+
+        let read_out = ReadTool
+            .execute(json!({"path": "short.txt", "offset": 50, "limit": 10}), &c)
+            .await
+            .unwrap();
+        assert!(read_out.output.content.contains("past the end"));
+        assert!(read_out.output.content.contains("2 lines"));
     }
 }

@@ -15,6 +15,7 @@ pub enum GoalStatus {
     Completed,
     Blocked,
     Cancelled,
+    Interrupted,
     BudgetExceeded,
     MaxCycles,
 }
@@ -26,6 +27,7 @@ impl GoalStatus {
             GoalStatus::Completed => "completed",
             GoalStatus::Blocked => "blocked",
             GoalStatus::Cancelled => "cancelled",
+            GoalStatus::Interrupted => "interrupted",
             GoalStatus::BudgetExceeded => "budget_exceeded",
             GoalStatus::MaxCycles => "max_cycles",
         }
@@ -74,12 +76,20 @@ pub struct GoalState {
     pub status: GoalStatus,
     pub cycle: u32,
     pub max_cycles: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_cost_usd: Option<f64>,
     #[serde(default)]
     pub total_steps: u32,
     #[serde(default)]
     pub total_tool_calls: u32,
     #[serde(default)]
     pub total_cost_usd: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_commit: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub changed_files: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_external_action: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub milestones: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -92,6 +102,26 @@ pub struct GoalState {
     pub last_error: Option<String>,
     pub started_at: i64,
     pub updated_at: i64,
+}
+
+/// Read-only site check comparing a persisted `GoalState` checkpoint against
+/// the live workspace so users can verify state before explicitly resuming.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct GoalRecoveryReport {
+    pub goal: GoalState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_head: Option<String>,
+    #[serde(default)]
+    pub head_changed: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dirty_files: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remaining_cost_usd: Option<f64>,
+    #[serde(default)]
+    pub remaining_cycles: u32,
+    pub can_resume: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 /// Mutable per-session metadata exposed on snapshots and persisted next to the

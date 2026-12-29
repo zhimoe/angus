@@ -24,6 +24,8 @@ use tokio_util::sync::CancellationToken;
 
 const BACKLOG_CAP: usize = 4096;
 const BROADCAST_CAP: usize = 2048;
+/// Default pending interaction TTL metadata (10 minutes).
+pub const DEFAULT_INTERACTION_TTL_MS: i64 = 10 * 60 * 1000;
 
 // ---------------------------------------------------------------------------
 // Event hub
@@ -433,6 +435,8 @@ pub struct SharedSession {
     pub git_branch: Option<String>,
     pub file_state_cache: Arc<crate::tools::fs::FileStateCache>,
     pub bg_shells: Arc<crate::tools::shell::BackgroundShellManager>,
+    /// Bounds concurrent subagents per session tree (default 4).
+    pub(crate) subagent_sem: Arc<tokio::sync::Semaphore>,
     /// Subagents cannot prompt the user; Ask becomes Deny.
     pub auto_deny_approvals: bool,
     /// Serializes permission-mode changes with authorization and tool launch.
@@ -1333,6 +1337,7 @@ impl ApprovalBroker {
                 .unwrap_or_default()
                 .as_bytes(),
         );
+        let now = now_ms();
         let req = ApprovalRequest {
             request_id: RequestId::new(),
             call_id: call_id.clone(),
@@ -1341,6 +1346,8 @@ impl ApprovalBroker {
             summary,
             preview,
             provenance,
+            created_at: Some(now),
+            expires_at: Some(now + DEFAULT_INTERACTION_TTL_MS),
         };
         let (tx, rx) = oneshot::channel();
         self.pending
@@ -1348,7 +1355,6 @@ impl ApprovalBroker {
             .unwrap()
             .insert(req.request_id.clone(), tx);
         self.shared.issue_approval(&req.request_id);
-        let now = now_ms();
         let policy_ver = self.shared.policy_version();
         let sid = self.shared.session_id();
         {
@@ -1496,11 +1502,14 @@ impl QuestionBroker {
         if self.auto_deny {
             return None;
         }
+        let now = now_ms();
         let req = QuestionRequest {
             request_id: RequestId::new(),
             question,
             options,
             allow_free_text: true,
+            created_at: Some(now),
+            expires_at: Some(now + DEFAULT_INTERACTION_TTL_MS),
         };
         let (tx, rx) = oneshot::channel();
         self.pending
@@ -1508,7 +1517,6 @@ impl QuestionBroker {
             .unwrap()
             .insert(req.request_id.clone(), tx);
         self.shared.issue_question(&req.request_id);
-        let now = now_ms();
         let policy_ver = self.shared.policy_version();
         let sid = self.shared.session_id();
         {
@@ -1637,6 +1645,14 @@ pub struct TurnControl {
     pub questions: Arc<QuestionBroker>,
     /// Depth of this agent in the subagent tree (0 = main agent).
     pub depth: u32,
+    /// When true, read-only subagent schema filtering strips mutating/exec tools.
+    pub read_only: bool,
+    /// Optional per-turn step override (e.g. subagent budget = 100, goal cycle >= 120).
+    pub max_steps_override: Option<u32>,
+    /// Optional per-turn wall-clock timeout in seconds (`None` or `Some(0)` = unlimited).
+    pub timeout_secs: Option<u64>,
+    /// Populated when the per-turn wall-clock timeout cancels this turn.
+    pub timeout_cause: Arc<StdMutex<Option<String>>>,
     /// Extra system section (e.g. subagent role note).
     pub system_note: Option<String>,
     /// Progress callback into the parent tool item (subagents only).
@@ -1661,10 +1677,25 @@ impl TurnControl {
             approvals,
             questions,
             depth,
+            read_only: false,
+            max_steps_override: None,
+            timeout_secs: None,
+            timeout_cause: Arc::new(StdMutex::new(None)),
             child_changes: Default::default(),
             system_note: None,
             external_progress: None,
         }
+    }
+
+    pub fn set_timeout_cause(&self, cause: String) {
+        let mut slot = self.timeout_cause.lock().unwrap();
+        if slot.is_none() {
+            *slot = Some(cause);
+        }
+    }
+
+    pub fn timeout_cause(&self) -> Option<String> {
+        self.timeout_cause.lock().unwrap().clone()
     }
 
     pub fn emit_progress(&self, message: &str) {

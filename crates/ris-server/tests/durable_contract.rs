@@ -3,7 +3,7 @@
 //! Turns the four behaviors observed by `probe.py` into deterministic,
 //! repeatable assertions covering HTTP -> Actor -> Store -> Restart recovery.
 
-use futures::StreamExt;
+use futures_util::StreamExt;
 use ris_core::AgentRuntime;
 use ris_core::config::{CliOverrides, RuntimeConfig};
 use ris_core::provider::{MockProvider, ScriptedTurn, StopReason};

@@ -158,7 +158,7 @@ impl Tool for UseSkillTool {
         if ctx
             .skills
             .get(&args.name)
-            .is_some_and(|s| s.disable_model_invocation)
+            .is_some_and(|s| s.disable_model_invocation && !ctx.host.user_named_skill(&s.name))
         {
             return Err(ToolError::Failed(
                 "This skill requires explicit user invocation.".into(),
@@ -286,7 +286,10 @@ impl Tool for TaskTool {
             .map_err(ToolError::Failed)?;
         let pres = ToolPresentation::new(ToolKind::Task, format!("Subagent: {description}"))
             .with_summary("completed");
-        Ok(ToolOutcome::ok(format!("Subagent report:\n{result}"), pres))
+        Ok(
+            ToolOutcome::ok(format!("Subagent report:\n{}", result.text), pres)
+                .with_tainted(result.tainted),
+        )
     }
 }
 

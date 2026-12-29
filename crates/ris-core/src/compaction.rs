@@ -161,10 +161,114 @@ fn build_post_compaction_restoration(
     }
 }
 
+fn clip_label_chars(s: &str, max_chars: usize) -> String {
+    let collapsed = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut chars = collapsed.chars();
+    let prefix: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{prefix}...")
+    } else {
+        prefix
+    }
+}
+
+fn summarize_tool_call_label(name: &str, input: &serde_json::Value) -> String {
+    let name = name.trim();
+    if name.is_empty() {
+        return String::new();
+    }
+    let str_arg = |key: &str| {
+        input
+            .get(key)
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    };
+    let pos_int_arg = |key: &str| input.get(key).and_then(|v| v.as_u64()).filter(|&n| n > 0);
+    match name {
+        "read" | "read_file" => {
+            let Some(p) = str_arg("path") else {
+                return name.to_string();
+            };
+            if let Some(sel) = str_arg("select") {
+                return format!(
+                    "{name}({} select={})",
+                    clip_label_chars(p, 80),
+                    clip_label_chars(sel, 32)
+                );
+            }
+            let start = pos_int_arg("offset").or_else(|| pos_int_arg("start_line"));
+            let limit = pos_int_arg("limit");
+            let end = pos_int_arg("end_line").or_else(|| {
+                start
+                    .zip(limit)
+                    .map(|(s, l)| s.saturating_add(l).saturating_sub(1))
+            });
+            match (start, end) {
+                (Some(s), Some(e)) => format!("{name}({}:{s}-{e})", clip_label_chars(p, 80)),
+                (Some(s), None) => format!("{name}({}:{s}-)", clip_label_chars(p, 80)),
+                _ => format!("{name}({})", clip_label_chars(p, 80)),
+            }
+        }
+        "grep" => {
+            let pat = str_arg("pattern");
+            let p = str_arg("path");
+            match (pat, p) {
+                (Some(pat), Some(p)) => format!(
+                    "grep({:?} in {})",
+                    clip_label_chars(pat, 40),
+                    clip_label_chars(p, 48)
+                ),
+                (Some(pat), None) => format!("grep({:?})", clip_label_chars(pat, 48)),
+                _ => name.to_string(),
+            }
+        }
+        "glob" => match str_arg("pattern") {
+            Some(pat) => format!("glob({})", clip_label_chars(pat, 64)),
+            None => name.to_string(),
+        },
+        "shell" | "run_command" | "bash" => match str_arg("command") {
+            Some(cmd) => format!("{name}({})", clip_label_chars(cmd, 48)),
+            None => name.to_string(),
+        },
+        _ => name.to_string(),
+    }
+}
+
+fn collect_tool_call_labels(messages: &[Message]) -> std::collections::HashMap<String, String> {
+    let mut labels = std::collections::HashMap::new();
+    for msg in messages {
+        if msg.role != Role::Assistant {
+            continue;
+        }
+        for block in &msg.content {
+            if let ContentBlock::ToolUse { id, name, input } = block {
+                let label = summarize_tool_call_label(name, input);
+                if !label.is_empty() {
+                    labels.insert(id.0.clone(), label);
+                }
+            }
+        }
+    }
+    labels
+}
+
+fn format_omitted_tool_placeholder(label: &str, orig_bytes: usize) -> String {
+    if !label.is_empty() {
+        format!(
+            "[old tool output omitted: tool={label} original_bytes={orig_bytes}; re-read if needed]"
+        )
+    } else {
+        format!("[old tool output omitted: original_bytes={orig_bytes}; re-read if needed]")
+    }
+}
+
 /// Level-1 zero-LLM-cost aggressive tool-output pruning for 413 context
-/// overflow recovery. Replaces large successful tool results outside the most
-/// recent `keep_recent_exchanges` user/assistant exchanges with compact
-/// placeholders. Returns the total bytes freed.
+/// overflow recovery. Replaces large successful tool results (and old tool
+/// image attachments) outside the most recent `keep_recent_exchanges`
+/// user/assistant exchanges with compact labeled placeholders so the model
+/// knows what was already read and avoids redundant re-reads. Returns the
+/// total bytes freed.
 pub fn prune_tool_results_aggressive(
     messages: &mut [Message],
     keep_recent_exchanges: usize,
@@ -192,23 +296,43 @@ pub fn prune_tool_results_aggressive(
         protected_from = messages.len().saturating_sub(4);
     }
 
+    let labels = collect_tool_call_labels(messages);
     let mut freed = 0usize;
     for msg in messages.iter_mut().take(protected_from) {
+        let has_tool_result = msg
+            .content
+            .iter()
+            .any(|b| matches!(b, ContentBlock::ToolResult { .. }));
+        let mut image_bytes_dropped = 0usize;
+        if has_tool_result {
+            msg.content.retain(|b| {
+                if let ContentBlock::Image { data, .. } = b {
+                    image_bytes_dropped += data.len();
+                    false
+                } else {
+                    true
+                }
+            });
+            freed += image_bytes_dropped;
+        }
         for block in &mut msg.content {
             if let ContentBlock::ToolResult {
+                tool_use_id,
                 content,
                 is_error,
                 name,
-                ..
             } = block
                 && !*is_error
+                && !content.starts_with("[old tool output omitted:")
                 && content.len() > 400
             {
                 let original_len = content.len();
-                let tool = name.as_deref().unwrap_or("tool");
-                let placeholder = format!(
-                    "[old tool output omitted: {tool}, {original_len} bytes; re-read if needed]"
-                );
+                let label = labels
+                    .get(&tool_use_id.0)
+                    .map(String::as_str)
+                    .or(name.as_deref())
+                    .unwrap_or("tool");
+                let placeholder = format_omitted_tool_placeholder(label, original_len);
                 if placeholder.len() < original_len {
                     freed += original_len - placeholder.len();
                     *content = placeholder;
@@ -217,6 +341,26 @@ pub fn prune_tool_results_aggressive(
         }
     }
     freed
+}
+
+/// Effective compaction threshold (ratio of context window) that scales up
+/// conservatively for large-context models while honoring any explicit
+/// `agent.compact_threshold` configured by the user.
+pub fn effective_compact_threshold(
+    configured_threshold: f64,
+    explicit: bool,
+    context_window: u64,
+) -> f64 {
+    if explicit {
+        return configured_threshold;
+    }
+    // For very large context windows (e.g. 1M tokens), keep compaction from
+    // firing prematurely while still bounding latency and cost around ~240k tokens.
+    if context_window >= 400_000 {
+        let cap_ratio = (240_000.0 / (context_window as f64)).clamp(0.24, configured_threshold);
+        return cap_ratio;
+    }
+    configured_threshold
 }
 
 /// Compact the conversation if there is compactable history before the chosen
@@ -463,5 +607,95 @@ mod tests {
             }
             _ => panic!("expected tool result"),
         }
+    }
+
+    #[test]
+    fn aggressive_prune_labels_cjk_safely_and_drops_old_images() {
+        let big = "y".repeat(2_000);
+        let cjk_pattern = "中".repeat(60);
+        let mut msgs = vec![
+            Message::user("turn 1"),
+            Message::new(
+                Role::Assistant,
+                vec![
+                    ContentBlock::ToolUse {
+                        id: CallId::from("c_read"),
+                        name: "read".into(),
+                        input: serde_json::json!({"path": "src/中文文件.rs", "offset": 10, "limit": 20}),
+                    },
+                    ContentBlock::ToolUse {
+                        id: CallId::from("c_grep"),
+                        name: "grep".into(),
+                        input: serde_json::json!({"pattern": cjk_pattern, "path": "crates/ris-core/src"}),
+                    },
+                ],
+            ),
+            Message::new(
+                Role::User,
+                vec![
+                    ContentBlock::ToolResult {
+                        tool_use_id: CallId::from("c_read"),
+                        content: big.clone(),
+                        is_error: false,
+                        name: Some("read".into()),
+                    },
+                    ContentBlock::ToolResult {
+                        tool_use_id: CallId::from("c_grep"),
+                        content: big.clone(),
+                        is_error: false,
+                        name: Some("grep".into()),
+                    },
+                    ContentBlock::Image {
+                        media_type: "image/png".into(),
+                        data: "A".repeat(4_096),
+                    },
+                ],
+            ),
+            Message::user("turn 2"),
+            Message::user("turn 3"),
+        ];
+        let freed = prune_tool_results_aggressive(&mut msgs, 2);
+        assert!(
+            freed > 7_000,
+            "expected text + image bytes freed, got {freed}"
+        );
+        // Old image attachment dropped.
+        assert!(
+            !msgs[2]
+                .content
+                .iter()
+                .any(|b| matches!(b, ContentBlock::Image { .. }))
+        );
+        match &msgs[2].content[0] {
+            ContentBlock::ToolResult { content, .. } => {
+                assert!(
+                    content.contains("tool=read(src/中文文件.rs:10-29)"),
+                    "expected labeled read placeholder: {content}"
+                );
+            }
+            _ => panic!("expected tool result"),
+        }
+        match &msgs[2].content[1] {
+            ContentBlock::ToolResult { content, .. } => {
+                assert!(
+                    content.contains("tool=grep(") && content.contains("..."),
+                    "expected UTF-8 clipped grep placeholder: {content}"
+                );
+                // Must serialize cleanly as valid JSON.
+                assert!(serde_json::to_string(content).is_ok());
+            }
+            _ => panic!("expected tool result"),
+        }
+    }
+
+    #[test]
+    fn effective_compact_threshold_honors_explicit_and_scales_large_window() {
+        assert!((effective_compact_threshold(0.80, true, 1_000_000) - 0.80).abs() < 1e-9);
+        assert!((effective_compact_threshold(0.80, false, 128_000) - 0.80).abs() < 1e-9);
+        let scaled = effective_compact_threshold(0.80, false, 1_000_000);
+        assert!(
+            (0.24..0.30).contains(&scaled),
+            "unexpected scaled ratio {scaled}"
+        );
     }
 }

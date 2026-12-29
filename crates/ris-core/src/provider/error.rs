@@ -17,6 +17,8 @@ pub enum ProviderError {
     Server { status: u16, message: String },
     #[error("network error: {0}")]
     Network(String),
+    #[error("LLM stream stalled: no data received for {timeout_secs}s")]
+    StreamIdle { timeout_secs: u64 },
     #[error("model refused the request: {0}")]
     Refused(String),
     #[error("unsupported: {0}")]
@@ -28,10 +30,16 @@ pub enum ProviderError {
 impl ProviderError {
     pub fn is_retryable(&self) -> bool {
         match self {
-            ProviderError::RateLimited { .. } | ProviderError::Network(_) => true,
+            ProviderError::RateLimited { .. }
+            | ProviderError::Network(_)
+            | ProviderError::StreamIdle { .. } => true,
             ProviderError::Server { status, .. } => *status >= 500,
             _ => false,
         }
+    }
+
+    pub fn is_stream_idle(&self) -> bool {
+        matches!(self, ProviderError::StreamIdle { .. })
     }
 
     pub fn is_context_length(&self) -> bool {
@@ -53,6 +61,8 @@ impl ProviderError {
             || lower.contains("prompt is too long")
             || lower.contains("maximum context")
             || lower.contains("too many tokens")
+            || lower.contains("token count exceeds")
+            || lower.contains("request_too_large")
             || lower.contains("input is too long")
         {
             return ProviderError::ContextLengthExceeded(message);

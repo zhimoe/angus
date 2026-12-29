@@ -15,7 +15,7 @@ pub use host::{ActionResult, Prompt, TuiAction, TuiHost};
 mod connect;
 pub use connect::read_secret;
 
-use futures::StreamExt;
+use futures_util::StreamExt;
 use ratatui::crossterm::event::{
     DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event,
     EventStream, KeyCode, KeyEventKind, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
@@ -141,15 +141,21 @@ async fn execute_action(
             }
             Err(e) => ActionResult::Unit(Some("Rewind preview failed".into()), Err(e)),
         },
-        TuiAction::StartGoal { session_id, spec } => {
-            ActionResult::GoalState(host.start_goal(&session_id, spec).await.map(Some))
-        }
-        TuiAction::GoalStatus { session_id } => {
-            ActionResult::GoalState(host.goal_status(&session_id).await)
-        }
-        TuiAction::StopGoal { session_id } => {
-            ActionResult::GoalState(host.stop_goal(&session_id).await)
-        }
+        TuiAction::StartGoal { session_id, spec } => ActionResult::GoalState(
+            host.start_goal(&session_id, spec)
+                .await
+                .map(|g| Some(Box::new(g))),
+        ),
+        TuiAction::GoalStatus { session_id } => ActionResult::GoalState(
+            host.goal_status(&session_id)
+                .await
+                .map(|opt| opt.map(Box::new)),
+        ),
+        TuiAction::StopGoal { session_id } => ActionResult::GoalState(
+            host.stop_goal(&session_id)
+                .await
+                .map(|opt| opt.map(Box::new)),
+        ),
         TuiAction::ShellEscape {
             session_id,
             command,

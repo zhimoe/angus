@@ -254,6 +254,21 @@ pub mod seatbelt {
             .replace('"', "\\\"")
     }
 
+    fn sbpl_regex_escape(path: &Path) -> String {
+        let mut out = String::new();
+        for ch in path.to_string_lossy().chars() {
+            match ch {
+                '\\' | '.' | '+' | '*' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '^' | '$'
+                | '|' | '"' => {
+                    out.push('\\');
+                    out.push(ch);
+                }
+                _ => out.push(ch),
+            }
+        }
+        out
+    }
+
     /// Per-user Darwin temporary directory (`getconf DARWIN_USER_TEMP_DIR`).
     /// `confstr` returns this independently of `TMPDIR`; tools such as `xcrun`
     /// and Apple's Python shim write their cache files there even when the
@@ -405,7 +420,8 @@ pub mod seatbelt {
             }
         }
         // When DARWIN_USER_TEMP_DIR is skipped because `workspace` lives inside it,
-        // still allow `xcrun_db` literal so Apple toolchain shims (`cc`, `xcrun`) work
+        // still allow `xcrun_db` and its mkstemp atomic staging files (`xcrun_db-*`)
+        // so Apple toolchain shims (`cc`, `xcrun`, `/usr/bin/python3`) work cleanly
         // without granting write access to any sibling directories.
         if let Some(darwin_tmp) = darwin_user_temp_dir()
             && !temp_root_allowed(&darwin_tmp, &workspace, raw_ws)
@@ -414,9 +430,17 @@ pub mod seatbelt {
                 .canonicalize()
                 .unwrap_or_else(|_| darwin_tmp.clone());
             allow.push_str(&format!(
-                " (literal \"{}/xcrun_db\")",
-                sbpl_escape(&darwin_c)
+                " (literal \"{}/xcrun_db\") (regex #\"^{}/xcrun_db-[A-Za-z0-9_]+$\")",
+                sbpl_escape(&darwin_c),
+                sbpl_regex_escape(&darwin_c)
             ));
+            if darwin_tmp != darwin_c {
+                allow.push_str(&format!(
+                    " (literal \"{}/xcrun_db\") (regex #\"^{}/xcrun_db-[A-Za-z0-9_]+$\")",
+                    sbpl_escape(&darwin_tmp),
+                    sbpl_regex_escape(&darwin_tmp)
+                ));
+            }
         }
 
         // Device sinks and file descriptors required by ordinary tools.
@@ -613,13 +637,30 @@ pub mod linux {
                     prefix.push(c.to_string_lossy().to_string());
                     prefix.push(c.to_string_lossy().to_string());
                 }
-                // Re-bind `.git/config`, `.git/config.worktree`, and `.git/hooks` read-only.
+                // Re-bind `.git/config`, `.git/config.worktree`, `.git/hooks`,
+                // and user Git config (`~/.gitconfig`, `~/.config/git`) read-only.
                 for rel in [".git/config", ".git/config.worktree", ".git/hooks"] {
                     let p = ws.join(rel);
                     if p.exists() {
                         prefix.push("--ro-bind".into());
                         prefix.push(p.to_string_lossy().to_string());
                         prefix.push(p.to_string_lossy().to_string());
+                    }
+                }
+                if let Some(home) = std::env::var_os("HOME")
+                    .filter(|s| !s.is_empty())
+                    .map(PathBuf::from)
+                {
+                    let home_canon = home.canonicalize().unwrap_or(home);
+                    for git_cfg in [
+                        home_canon.join(".gitconfig"),
+                        home_canon.join(".config").join("git"),
+                    ] {
+                        if git_cfg.exists() {
+                            prefix.push("--ro-bind".into());
+                            prefix.push(git_cfg.to_string_lossy().to_string());
+                            prefix.push(git_cfg.to_string_lossy().to_string());
+                        }
                     }
                 }
             }

@@ -831,7 +831,7 @@ async fn cmd_run(cli: Cli, args: RunArgs) -> i32 {
         Err(e) => return fail(e),
     };
     if let Some(steps) = args.max_steps {
-        cfg.agent.max_steps = steps.clamp(1, 500);
+        cfg.agent.max_steps = steps.min(500);
     }
     if args.no_net {
         cfg.sandbox.network = false;
@@ -1009,6 +1009,7 @@ async fn cmd_serve(cli: Cli, args: ServeArgs) -> i32 {
 
     let runtime = match ris_core::RuntimeBuilder::new(cfg)
         .tool_preset(preset)
+        .unattended(true)
         .build()
         .await
     {

@@ -4,7 +4,7 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::Response;
 use axum::routing::post;
 use axum::{Json, Router};
-use futures::StreamExt;
+use futures_util::StreamExt;
 use ris_core::provider::anthropic::{AnthropicConfig, AnthropicProvider};
 use ris_core::provider::gemini::{GeminiConfig, GeminiProvider};
 use ris_core::provider::openai_chat::{OpenAiChatConfig, OpenAiChatProvider};
@@ -42,7 +42,7 @@ async fn anthropic_handler(
     let mid = events.len() / 2;
     let bytes = events.as_bytes();
     let (a, b) = (bytes[..mid].to_vec(), bytes[mid..].to_vec());
-    let stream = futures::stream::iter(vec![Ok::<Vec<u8>, std::io::Error>(a), Ok(b)]);
+    let stream = futures_util::stream::iter(vec![Ok::<Vec<u8>, std::io::Error>(a), Ok(b)]);
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "text/event-stream")
@@ -609,4 +609,90 @@ async fn responses_http_call_and_usage() {
     assert_eq!(body["store"], false);
     assert_eq!(body["tools"][0]["type"], "function");
     assert_eq!(body["input"][0]["role"], "user");
+}
+
+#[tokio::test]
+async fn stream_idle_watchdog_aborts_stalled_headers_and_allows_active_chunks() {
+    use axum::body::Body;
+    use futures_util::stream;
+
+    let app = Router::new()
+        .route(
+            "/stall/v1/chat/completions",
+            post(|| async {
+                tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                ""
+            }),
+        )
+        .route(
+            "/active/v1/chat/completions",
+            post(|| async {
+                let s = stream::unfold(0u8, |step| async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                    match step {
+                        0 => Some((
+                            Ok::<_, std::io::Error>(
+                                "data: {\"choices\":[{\"delta\":{\"content\":\"chunk1 \"}}]}\n\n"
+                                    .to_string(),
+                            ),
+                            1,
+                        )),
+                        1 => Some((
+                            Ok::<_, std::io::Error>(
+                                "data: {\"choices\":[{\"delta\":{\"content\":\"chunk2\"}}]}\n\n"
+                                    .to_string(),
+                            ),
+                            2,
+                        )),
+                        2 => Some((
+                            Ok::<_, std::io::Error>(
+                                "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+                                    .to_string(),
+                            ),
+                            3,
+                        )),
+                        _ => None,
+                    }
+                });
+                axum::response::Response::builder()
+                    .header("content-type", "text/event-stream")
+                    .body(Body::from_stream(s))
+                    .unwrap()
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    // 1. Pre-header stall trips StreamIdle at 1s.
+    let mut stall_cfg = OpenAiChatConfig::new(format!("http://{addr}/stall/v1"), None, vec![]);
+    stall_cfg.stream_idle_timeout_secs = Some(1);
+    let stall_provider = OpenAiChatProvider::new("stall", stall_cfg);
+    let err = match stall_provider.stream(req("gpt-test")).await {
+        Ok(_) => panic!("expected StreamIdle error"),
+        Err(e) => e,
+    };
+    assert!(err.is_stream_idle(), "expected StreamIdle, got {err:?}");
+
+    // 2. Active chunked stream (total ~750ms across 3 chunks, each < 1s idle) succeeds cleanly.
+    let mut active_cfg = OpenAiChatConfig::new(format!("http://{addr}/active/v1"), None, vec![]);
+    active_cfg.stream_idle_timeout_secs = Some(1);
+    let active_provider = OpenAiChatProvider::new("active", active_cfg);
+    let events = active_provider
+        .stream(req("gpt-test"))
+        .await
+        .unwrap()
+        .map(Result::unwrap)
+        .collect::<Vec<_>>()
+        .await;
+    let combined: String = events
+        .iter()
+        .filter_map(|e| match e {
+            StreamEvent::TextDelta { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(combined, "chunk1 chunk2");
 }

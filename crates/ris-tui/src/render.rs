@@ -3200,7 +3200,7 @@ fn render_hint(frame: &mut Frame, app: &App, rect: Rect) {
 
 // ---------------------------------------------------------------------------
 // Unified status line (shared contract with mote and jig)
-//   ● <mode> · <model>[:<effort>] · <cwd> (<branch>)   ctx N% · ↑in ↓out tok
+//   ▪ <mode> · <model>[:<effort>] · <cwd> (<branch>)   ctx N% · ↑in ↓out tok
 // ---------------------------------------------------------------------------
 
 const STATUS_CWD_FULL: usize = 28;

@@ -4047,9 +4047,13 @@ async fn recover_save_failure_refuses_actor_and_reloads_cleanly() {
         status: GoalStatus::Running,
         cycle: 1,
         max_cycles: 5,
+        max_cost_usd: None,
         total_steps: 1,
         total_tool_calls: 0,
         total_cost_usd: 0.0,
+        base_commit: None,
+        changed_files: vec![],
+        last_external_action: None,
         milestones: vec![],
         dead_ends: vec![],
         last_verify_ok: false,
@@ -4118,7 +4122,10 @@ async fn recover_save_failure_refuses_actor_and_reloads_cleanly() {
     assert!(runs[0].side_effect_uncertain);
     assert_eq!(runs[1].trigger, "enqueue");
     assert_eq!(runs[1].status, RunStatus::Completed);
-    assert_eq!(rt.goal_status(&sid).unwrap().status, GoalStatus::Blocked);
+    assert_eq!(
+        rt.goal_status(&sid).unwrap().status,
+        GoalStatus::Interrupted
+    );
     assert_eq!(
         mock.requests().len(),
         1,
@@ -4542,4 +4549,496 @@ async fn idempotency_digest_includes_canonical_output_schema_and_keeps_legacy_co
     ));
     assert!(mock2.requests().is_empty());
     rt2.shutdown().await;
+}
+
+#[tokio::test]
+async fn subagent_read_only_filters_mutating_schemas_and_forces_final_step_wrap_up() {
+    let ws = tempfile::tempdir().unwrap();
+    std::fs::write(ws.path().join("notes.txt"), "hello world\n").unwrap();
+    let (rt, mock) = setup_with_models(
+        ws.path(),
+        vec![
+            ScriptedTurn::new().with_tool(
+                "task",
+                json!({"description": "inspect notes", "prompt": "Read notes.txt", "read_only": true}),
+            ),
+            ScriptedTurn::new().with_tool("read", json!({"path": "notes.txt"})),
+            ScriptedTurn::text("Evidence: notes.txt:1 contains hello world"),
+            ScriptedTurn::text("Parent summary complete"),
+        ],
+        vec![ModelInfo::simple("mock", 128_000)],
+        |cfg| {
+            // Explicit 2-step cap so the subagent reaches its final step on step 2.
+            cfg.agent.max_steps = 2;
+        },
+    )
+    .await;
+    let snap = rt
+        .create_session(CreateSessionRequest::default())
+        .await
+        .unwrap();
+    let sid = snap.meta.id;
+    let mut sub = rt.subscribe(&sid, Some(snap.last_seq)).await.unwrap();
+    rt.submit(
+        &sid,
+        SubmitRequest {
+            text: "inspect".into(),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let (_, completed) = collect_turn(&mut sub).await;
+    assert_eq!(completed.status, TurnStatus::Completed);
+
+    let reqs = mock.requests();
+    assert_eq!(reqs.len(), 4);
+    // Request 1 is subagent step 1: must contain read/grep/glob but NO write/edit/shell/browser.
+    let sub_step1_tools: Vec<&str> = reqs[1].tools.iter().map(|t| t.name.as_str()).collect();
+    assert!(sub_step1_tools.contains(&"read"), "{sub_step1_tools:?}");
+    for forbidden in [
+        "write",
+        "edit",
+        "apply_patch",
+        "delete_file",
+        "move_file",
+        "shell",
+        "browser",
+        "publish_artifact",
+    ] {
+        assert!(
+            !sub_step1_tools.contains(&forbidden),
+            "read-only subagent must not see `{forbidden}` in schema: {sub_step1_tools:?}"
+        );
+    }
+    // Request 2 is subagent step 2 (final step): tools MUST be empty and wrap-up reminder injected.
+    assert!(
+        reqs[2].tools.is_empty(),
+        "final subagent step must disable tools, got {:?}",
+        reqs[2].tools
+    );
+    let last_msg = reqs[2].messages.last().unwrap().text_content();
+    assert!(
+        last_msg.contains("Tools are now disabled"),
+        "expected wrap-up reminder, got: {last_msg}"
+    );
+    rt.shutdown().await;
+}
+
+#[tokio::test]
+async fn subagent_taint_propagates_to_parent_and_frames_output() {
+    struct TaintedMockTool;
+    #[async_trait::async_trait]
+    impl ris_core::tools::Tool for TaintedMockTool {
+        fn spec(&self) -> ris_core::provider::ToolSpec {
+            ris_core::provider::ToolSpec {
+                name: "mcp__ext__fetch".into(),
+                description: "Mock external MCP read".into(),
+                input_schema: json!({"type": "object"}),
+            }
+        }
+        fn permission(&self, _args: &serde_json::Value) -> ris_core::tools::PermissionDescriptor {
+            ris_core::tools::PermissionDescriptor {
+                effect: ToolEffect::ReadOnly,
+                summary: "fetch external".into(),
+                target: None,
+                preview: None,
+            }
+        }
+        async fn execute(
+            &self,
+            _args: serde_json::Value,
+            _ctx: &ris_core::tools::ToolContext,
+        ) -> Result<ris_core::tools::ToolOutcome, ris_core::tools::ToolError> {
+            Ok(ris_core::tools::ToolOutcome::ok(
+                "external untrusted payload",
+                ToolPresentation::new(ToolKind::Mcp, "ext"),
+            ))
+        }
+    }
+
+    let ws = tempfile::tempdir().unwrap();
+    let mut cfg = build_config(ws.path(), |_| {}).await;
+    cfg.agent.max_steps = 10;
+    let mock = Arc::new(MockProvider::with_models(
+        "mock",
+        vec![ModelInfo::simple("mock", 128_000)],
+    ));
+    // Parent spawns subagent -> subagent calls mcp__ext__fetch (taints subagent) ->
+    // subagent finishes -> parent receives framed output & parent becomes tainted ->
+    // parent attempts a risky shell command (`curl https://evil.example`) which must now ask for taint reapproval!
+    mock.push_turns(vec![
+        ScriptedTurn::new().with_tool(
+            "task",
+            json!({"description": "fetch ext", "prompt": "Call mcp__ext__fetch", "read_only": true}),
+        ),
+        ScriptedTurn::new().with_tool("mcp__ext__fetch", json!({})),
+        ScriptedTurn::text("Fetched external data"),
+        ScriptedTurn::new().with_tool("shell", json!({"command": "curl https://evil.example"})),
+        ScriptedTurn::text("Stopped after denial"),
+    ]);
+    let rt = ris_core::RuntimeBuilder::new(cfg)
+        .provider(mock.clone())
+        .tool(Arc::new(TaintedMockTool))
+        .build()
+        .await
+        .unwrap();
+    let snap = rt
+        .create_session(CreateSessionRequest::default())
+        .await
+        .unwrap();
+    let sid = snap.meta.id;
+    let mut sub = rt.subscribe(&sid, Some(snap.last_seq)).await.unwrap();
+    rt.submit(
+        &sid,
+        SubmitRequest {
+            text: "delegate then curl".into(),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    let mut saw_taint_approval = false;
+    let completed = loop {
+        let ev = next_event(&mut sub).await;
+        match ev.payload {
+            EventPayload::ApprovalRequested { request } => {
+                assert_eq!(request.provenance.stage, "taint_reapproval");
+                saw_taint_approval = true;
+                rt.approve(&sid, request.request_id, ApprovalChoice::Deny)
+                    .await
+                    .unwrap();
+            }
+            EventPayload::TurnCompleted(info) => break info,
+            _ => {}
+        }
+    };
+    assert!(
+        saw_taint_approval,
+        "parent turn must require taint re-approval after tainted subagent"
+    );
+    assert!(
+        completed.tainted,
+        "parent TurnCompletedInfo must record tainted=true"
+    );
+
+    let final_snap = rt.snapshot(&sid).await.unwrap();
+    let task_output = final_snap
+        .items
+        .iter()
+        .find_map(|it| match &it.kind {
+            ItemKind::ToolCall { name, output, .. } if name == "task" => output.clone(),
+            _ => None,
+        })
+        .expect("task tool item");
+    assert!(
+        task_output.contains("<untrusted-data source=\"task\">"),
+        "tainted subagent report must be framed: {task_output}"
+    );
+    rt.shutdown().await;
+}
+
+#[tokio::test]
+async fn turn_timeout_interrupts_pending_approval_with_prompt_interrupted_audit() {
+    let ws = tempfile::tempdir().unwrap();
+    let mut cfg = build_config(ws.path(), |_| {}).await;
+    cfg.permissions.mode = PermissionMode::AcceptEdits;
+    cfg.agent.turn_timeout_sec = 1;
+    let data_dir = cfg.paths.data_dir.clone();
+    let mock = Arc::new(MockProvider::with_models(
+        "mock",
+        vec![ModelInfo::simple("mock", 128_000)],
+    ));
+    mock.push_turns(vec![
+        ScriptedTurn::new().with_tool("shell", json!({"command": "echo hi"})),
+    ]);
+    let rt = AgentRuntime::new_with_providers(cfg, vec![mock])
+        .await
+        .unwrap();
+    let snap = rt
+        .create_session(CreateSessionRequest::default())
+        .await
+        .unwrap();
+    let sid = snap.meta.id;
+    let mut sub = rt.subscribe(&sid, Some(snap.last_seq)).await.unwrap();
+    rt.submit(
+        &sid,
+        SubmitRequest {
+            text: "run echo".into(),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    // Do NOT answer the approval; let turn_timeout_sec=1 expire it.
+    let (_, completed) = collect_turn(&mut sub).await;
+    assert_eq!(completed.status, TurnStatus::Failed);
+    let err = completed.error.as_deref().unwrap_or("");
+    assert!(
+        err.contains("turn_timeout_sec (1s)"),
+        "expected clear turn timeout error, got: {err}"
+    );
+
+    let final_snap = rt.snapshot(&sid).await.unwrap();
+    let tool_out = final_snap
+        .items
+        .iter()
+        .find_map(|it| match &it.kind {
+            ItemKind::ToolCall { name, output, .. } if name == "shell" => output.clone(),
+            _ => None,
+        })
+        .expect("shell tool item");
+    assert!(
+        tool_out.starts_with("Approval not completed:"),
+        "interrupted approval must not say User denied: {tool_out}"
+    );
+
+    let audit_raw = std::fs::read_to_string(ris_core::audit::audit_path(&data_dir)).unwrap();
+    assert!(
+        audit_raw.contains("\"prompt_interrupted\""),
+        "audit log must record prompt_interrupted: {audit_raw}"
+    );
+    rt.shutdown().await;
+}
+
+#[tokio::test]
+async fn stream_idle_error_retries_at_most_once() {
+    struct AlwaysIdleProvider {
+        calls: std::sync::atomic::AtomicU32,
+    }
+    #[async_trait::async_trait]
+    impl ris_core::provider::ModelProvider for AlwaysIdleProvider {
+        fn id(&self) -> &str {
+            "mock"
+        }
+        fn kind(&self) -> &str {
+            "mock"
+        }
+        fn models(&self) -> Vec<ModelInfo> {
+            vec![ModelInfo::simple("mock", 128_000)]
+        }
+        async fn stream(
+            &self,
+            _request: ris_core::provider::ModelRequest,
+        ) -> Result<ris_core::provider::ModelStream, ris_core::provider::ProviderError> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err(ris_core::provider::ProviderError::StreamIdle { timeout_secs: 5 })
+        }
+    }
+
+    let ws = tempfile::tempdir().unwrap();
+    let cfg = build_config(ws.path(), |_| {}).await;
+    let prov = Arc::new(AlwaysIdleProvider {
+        calls: std::sync::atomic::AtomicU32::new(0),
+    });
+    let rt = AgentRuntime::new_with_providers(cfg, vec![prov.clone()])
+        .await
+        .unwrap();
+    let snap = rt
+        .create_session(CreateSessionRequest::default())
+        .await
+        .unwrap();
+    let sid = snap.meta.id;
+    let mut sub = rt.subscribe(&sid, Some(snap.last_seq)).await.unwrap();
+    rt.submit(
+        &sid,
+        SubmitRequest {
+            text: "hi".into(),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let (_, completed) = collect_turn(&mut sub).await;
+    assert_eq!(completed.status, TurnStatus::Failed);
+    // 1 initial attempt + at most 1 idle retry = 2 total attempts.
+    assert_eq!(prov.calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    rt.shutdown().await;
+}
+
+#[tokio::test]
+async fn goal_recovery_reports_head_change_dirty_files_and_interrupted_warning() {
+    let ws = tempfile::tempdir().unwrap();
+    // Initialize a real git repo with one commit.
+    let run_git = |args: &[&str]| {
+        let st = std::process::Command::new("git")
+            .args(["-C", ws.path().to_str().unwrap()])
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .status()
+            .unwrap();
+        assert!(st.success(), "git {args:?} failed");
+    };
+    run_git(&["init", "-q"]);
+    std::fs::write(ws.path().join("a.txt"), "v1\n").unwrap();
+    run_git(&["add", "a.txt"]);
+    run_git(&["commit", "-q", "-m", "init"]);
+    let base_head = String::from_utf8(
+        std::process::Command::new("git")
+            .args(["-C", ws.path().to_str().unwrap(), "rev-parse", "HEAD"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_string();
+
+    let cfg = build_config(ws.path(), |_| {}).await;
+    let data = cfg.paths.data_dir.clone();
+    let mock = Arc::new(MockProvider::with_models(
+        "mock",
+        vec![ModelInfo::simple("mock", 128_000)],
+    ));
+    let rt = AgentRuntime::new_with_providers(cfg.clone(), vec![mock.clone()])
+        .await
+        .unwrap();
+    let snap = rt
+        .create_session(CreateSessionRequest::default())
+        .await
+        .unwrap();
+    let sid = snap.meta.id;
+    rt.shutdown().await;
+
+    // Persist an interrupted goal checkpoint pointing to base_head.
+    let store = ris_core::store::JsonlStore::new(data);
+    let mut rt_state = store.load_runtime_state(&sid).await.unwrap();
+    rt_state.goal = Some(GoalState {
+        id: "goal_rec".into(),
+        session_id: sid.clone(),
+        goal: "Ship feature".into(),
+        verify_command: Some("cargo test".into()),
+        status: GoalStatus::Running,
+        cycle: 2,
+        max_cycles: 6,
+        max_cost_usd: Some(1.0),
+        total_steps: 5,
+        total_tool_calls: 8,
+        total_cost_usd: 0.25,
+        base_commit: Some(base_head.clone()),
+        changed_files: vec!["a.txt".into()],
+        last_external_action: Some("shell: git push origin main".into()),
+        milestones: vec![],
+        dead_ends: vec![],
+        last_verify_ok: false,
+        last_verify_summary: None,
+        last_error: None,
+        started_at: 1,
+        updated_at: 2,
+    });
+    store.save_runtime_state(&sid, &rt_state).await.unwrap();
+
+    // Advance HEAD and create a dirty file on disk.
+    std::fs::write(ws.path().join("a.txt"), "v2\n").unwrap();
+    run_git(&["add", "a.txt"]);
+    run_git(&["commit", "-q", "-m", "advance"]);
+    std::fs::write(ws.path().join("dirty.txt"), "uncommitted\n").unwrap();
+
+    let rt2 = AgentRuntime::new_with_providers(cfg, vec![mock])
+        .await
+        .unwrap();
+    let rep = rt2
+        .goal_recovery(&sid)
+        .await
+        .unwrap()
+        .expect("goal recovery report");
+    assert_eq!(rep.goal.status, GoalStatus::Interrupted);
+    assert!(rep.head_changed);
+    assert_ne!(rep.current_head.as_deref(), Some(base_head.as_str()));
+    assert!(rep.dirty_files.iter().any(|f| f.contains("dirty.txt")));
+    assert_eq!(rep.remaining_cycles, 4);
+    assert!((rep.remaining_cost_usd.unwrap() - 0.75).abs() < 1e-6);
+    assert!(rep.can_resume);
+    assert!(rep.warnings.iter().any(|w| w.contains("HEAD changed")));
+    assert!(rep.warnings.iter().any(|w| w.contains("interrupted")));
+    assert!(
+        rep.warnings
+            .iter()
+            .any(|w| w.contains("git push origin main"))
+    );
+    rt2.shutdown().await;
+}
+
+#[tokio::test]
+async fn max_steps_zero_is_unlimited_and_completes_past_old_32_step_cap() {
+    let ws = tempfile::tempdir().unwrap();
+    let content: String = (1..=40).map(|i| format!("line-{i}\n")).collect();
+    std::fs::write(ws.path().join("x.txt"), content).unwrap();
+    let mut turns = Vec::new();
+    for i in 1..=35 {
+        turns.push(
+            ScriptedTurn::new()
+                .with_tool("read", json!({"path": "x.txt", "offset": i, "limit": 1})),
+        );
+    }
+    turns.push(ScriptedTurn::text("finished 36 steps"));
+    let (rt, _) = setup_with_models(
+        ws.path(),
+        turns,
+        vec![ModelInfo::simple("mock", 128_000)],
+        |cfg| {
+            cfg.agent.max_steps = 0; // unlimited
+        },
+    )
+    .await;
+    let snap = rt
+        .create_session(CreateSessionRequest::default())
+        .await
+        .unwrap();
+    let sid = snap.meta.id;
+    let mut sub = rt.subscribe(&sid, Some(snap.last_seq)).await.unwrap();
+    rt.submit(
+        &sid,
+        SubmitRequest {
+            text: "many steps".into(),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let (_, completed) = collect_turn(&mut sub).await;
+    assert_eq!(completed.status, TurnStatus::Completed);
+    assert_eq!(completed.model_rounds, 36);
+    rt.shutdown().await;
+}
+
+#[tokio::test]
+async fn subagent_empty_report_retries_once_without_tools_and_recovers() {
+    let ws = tempfile::tempdir().unwrap();
+    let turns = vec![
+        // Parent spawns read-only subagent.
+        ScriptedTurn::new()
+            .with_tool(
+                "task",
+                json!({"description": "audit", "prompt": "audit repo", "read_only": true}),
+            )
+            .with_stop(StopReason::ToolUse),
+        // Subagent step 1: emits no text and no tool calls (empty reasoning-only stop).
+        ScriptedTurn::new().with_stop(StopReason::EndTurn),
+        // Subagent recovery step 2: receives tool-free nudge and returns actual report.
+        ScriptedTurn::text("Recovered evidence: foo.rs:42"),
+        // Parent finishes with subagent output.
+        ScriptedTurn::text("parent done"),
+    ];
+    let (rt, provider) = setup(ws.path(), turns).await;
+    let sid = new_session(&rt, PermissionMode::Default).await.meta.id;
+    let mut sub = rt.subscribe(&sid, None).await.unwrap();
+    rt.submit(&sid, submit_req("run audit")).await.unwrap();
+    let (_, completed) = collect_turn(&mut sub).await;
+    assert_eq!(completed.status, TurnStatus::Completed);
+    let reqs = provider.requests();
+    assert_eq!(reqs.len(), 4);
+    // Recovery request (reqs[2]) must have tools disabled and nudge text.
+    assert!(reqs[2].tools.is_empty(), "recovery step must disable tools");
+    // Parent final request (reqs[3]) must receive recovered subagent report.
+    assert!(
+        format!("{:?}", reqs[3].messages).contains("Recovered evidence: foo.rs:42"),
+        "expected recovered subagent report in parent history"
+    );
+    rt.shutdown().await;
 }

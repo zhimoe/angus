@@ -250,7 +250,7 @@ pub enum ActionResult {
         title: String,
         lines: Vec<String>,
     },
-    GoalState(Result<Option<GoalState>, String>),
+    GoalState(Result<Option<Box<GoalState>>, String>),
     /// A unit result; the optional label is used in error toasts.
     Unit(Option<String>, Result<(), String>),
 }

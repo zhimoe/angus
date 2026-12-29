@@ -60,6 +60,12 @@ pub struct SubagentRequest {
     pub depth: u32,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SubagentOutcome {
+    pub text: String,
+    pub tainted: bool,
+}
+
 /// Services the runtime provides to tools without coupling tools to the actor.
 #[async_trait]
 pub trait ToolHost: Send + Sync {
@@ -69,7 +75,7 @@ pub trait ToolHost: Send + Sync {
         req: SubagentRequest,
         progress: ProgressFn,
         cancel: CancellationToken,
-    ) -> Result<String, String>;
+    ) -> Result<SubagentOutcome, String>;
     async fn ask_user(&self, question: String, options: Vec<String>) -> Result<String, String>;
     async fn spill(&self, name: &str, data: &[u8]) -> Result<String, String>;
     /// Search deferred MCP tools and load their schemas for this session.
@@ -83,6 +89,12 @@ pub trait ToolHost: Send + Sync {
     /// Search across persisted workspace sessions.
     async fn search_sessions(&self, _query: &str, _limit: usize) -> Result<String, String> {
         Err("session search is not available".into())
+    }
+    /// True when an authentic user message in the current session explicitly
+    /// named `name`, permitting `use_skill` to load a `disable-model-invocation`
+    /// skill requested by the user in natural language.
+    fn user_named_skill(&self, _name: &str) -> bool {
+        false
     }
     /// Publish a workspace file as a downloadable session output artifact.
     async fn publish_artifact(
@@ -143,6 +155,8 @@ pub struct FileMutationData {
 pub struct ToolOutcome {
     pub output: ToolOutput,
     pub mutations: Vec<FileMutationData>,
+    /// Dynamic taint flag propagated from nested executions (such as subagents).
+    pub tainted: bool,
 }
 
 impl ToolOutcome {
@@ -155,6 +169,7 @@ impl ToolOutcome {
                 images: Vec::new(),
             },
             mutations: Vec::new(),
+            tainted: false,
         }
     }
 
@@ -167,6 +182,7 @@ impl ToolOutcome {
                 images: Vec::new(),
             },
             mutations: Vec::new(),
+            tainted: false,
         }
     }
 
@@ -177,6 +193,11 @@ impl ToolOutcome {
 
     pub fn with_images(mut self, images: Vec<InputImage>) -> Self {
         self.output.images = images;
+        self
+    }
+
+    pub fn with_tainted(mut self, tainted: bool) -> Self {
+        self.tainted = tainted;
         self
     }
 }
@@ -398,6 +419,54 @@ impl ToolRegistry {
             .tools
             .iter()
             .filter(|(name, _)| !self.deferred.contains_key(*name) || discovered.contains(*name))
+            .map(|(_, t)| t.spec())
+            .collect();
+        specs.sort_by(|a, b| {
+            self.tier_rank(&a.name)
+                .cmp(&self.tier_rank(&b.name))
+                .then_with(|| a.name.cmp(&b.name))
+        });
+        specs
+    }
+
+    /// True if `name` is a registered read-only tool (excluding mutating, exec,
+    /// network, external, and interactive-only tools).
+    pub fn is_read_only_tool(&self, name: &str) -> bool {
+        if matches!(
+            name,
+            "shell"
+                | "shell_output"
+                | "shell_kill"
+                | "write_stdin"
+                | "write"
+                | "edit"
+                | "apply_patch"
+                | "delete_file"
+                | "move_file"
+                | "browser"
+                | "publish_artifact"
+                | "ask_user"
+        ) {
+            return false;
+        }
+        let Some(tool) = self.tools.get(name) else {
+            return false;
+        };
+        tool.permission(&Value::Object(Default::default()))
+            .effect
+            .is_read_only()
+    }
+
+    /// Visible read-only specs for a read-only subagent, filtering out mutating,
+    /// exec, and external tools from the model-facing schema.
+    pub fn read_only_specs_with_discovered(&self, discovered: &HashSet<String>) -> Vec<ToolSpec> {
+        let mut specs: Vec<ToolSpec> = self
+            .tools
+            .iter()
+            .filter(|(name, _)| {
+                (!self.deferred.contains_key(*name) || discovered.contains(*name))
+                    && self.is_read_only_tool(name)
+            })
             .map(|(_, t)| t.spec())
             .collect();
         specs.sort_by(|a, b| {
@@ -683,5 +752,22 @@ mod tests {
         assert_eq!(matched[0].name, "mcp__other__sum_values");
         let (matched, _) = reg.search_deferred_specs("no-such-thing", None);
         assert!(matched.is_empty());
+    }
+
+    #[test]
+    fn read_only_tool_filter_excludes_shell_output() {
+        let mut reg = ToolRegistry::new();
+        reg.register(Arc::new(fs::ReadTool));
+        reg.register(Arc::new(shell::ShellOutputTool));
+        reg.register(Arc::new(shell::ShellTool));
+        assert!(reg.is_read_only_tool("read"));
+        assert!(!reg.is_read_only_tool("shell"));
+        assert!(!reg.is_read_only_tool("shell_output"));
+        let names: Vec<String> = reg
+            .read_only_specs_with_discovered(&HashSet::new())
+            .into_iter()
+            .map(|s| s.name)
+            .collect();
+        assert_eq!(names, vec!["read"]);
     }
 }

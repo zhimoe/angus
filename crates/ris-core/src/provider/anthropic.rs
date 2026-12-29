@@ -2,10 +2,10 @@ use super::error::{ProviderError, parse_retry_after};
 use super::sse::SseDecoder;
 use super::{
     ContentBlock, Message, ModelProvider, ModelRequest, ModelStream, Role, StopReason, StreamEvent,
-    ToolSpec, default_http_client,
+    ToolSpec, default_http_client, resolve_stream_idle_timeout,
 };
 use async_trait::async_trait;
-use futures::StreamExt;
+use futures_util::StreamExt;
 use ris_wire::{ModelInfo, Usage};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -32,6 +32,8 @@ pub struct AnthropicConfig {
     /// Enable server-side model fallback on refusal for supported first-party
     /// models. Ignored for non-first-party base URLs.
     pub refusal_fallback: bool,
+    /// Per-stream idle watchdog timeout in seconds (defaults to 300s when `None` or `0`).
+    pub stream_idle_timeout_secs: Option<u64>,
     pub models: Vec<ModelInfo>,
 }
 
@@ -44,6 +46,7 @@ impl AnthropicConfig {
             thinking: true,
             effort: None,
             refusal_fallback: true,
+            stream_idle_timeout_secs: None,
             models: default_anthropic_models(),
         }
     }
@@ -320,10 +323,13 @@ impl ModelProvider for AnthropicProvider {
         if self.use_fallback(&request.model) {
             req = req.header("anthropic-beta", FALLBACK_BETA);
         }
-        let resp = req
-            .json(&body)
-            .send()
+        let idle_timeout = resolve_stream_idle_timeout(self.cfg.stream_idle_timeout_secs);
+        let idle_secs = idle_timeout.as_secs().max(1);
+        let resp = tokio::time::timeout(idle_timeout, req.json(&body).send())
             .await
+            .map_err(|_| ProviderError::StreamIdle {
+                timeout_secs: idle_secs,
+            })?
             .map_err(|e| ProviderError::Network(format!("request failed: {e}")))?;
 
         let status = resp.status();
@@ -333,7 +339,12 @@ impl ModelProvider for AnthropicProvider {
                     .get("retry-after")
                     .and_then(|v| v.to_str().ok()),
             );
-            let body_text = resp.text().await.unwrap_or_default();
+            let body_text = tokio::time::timeout(idle_timeout, resp.text())
+                .await
+                .map_err(|_| ProviderError::StreamIdle {
+                    timeout_secs: idle_secs,
+                })?
+                .unwrap_or_default();
             return Err(ProviderError::from_http_status(
                 status.as_u16(),
                 &body_text,
@@ -344,14 +355,25 @@ impl ModelProvider for AnthropicProvider {
         let decoder = SseDecoder::new();
         let state = StreamState::default();
         let byte_stream = resp.bytes_stream();
-        let output = futures::stream::unfold(
-            (byte_stream, decoder, state, false),
-            |(mut bytes, mut decoder, mut state, done)| async move {
+        let output = futures_util::stream::unfold(
+            (byte_stream, decoder, state, false, idle_timeout, idle_secs),
+            |(mut bytes, mut decoder, mut state, done, idle_timeout, idle_secs)| async move {
                 if done {
                     return None;
                 }
                 loop {
-                    match bytes.next().await {
+                    let next_chunk = match tokio::time::timeout(idle_timeout, bytes.next()).await {
+                        Ok(item) => item,
+                        Err(_) => {
+                            return Some((
+                                vec![Err(ProviderError::StreamIdle {
+                                    timeout_secs: idle_secs,
+                                })],
+                                (bytes, decoder, state, true, idle_timeout, idle_secs),
+                            ));
+                        }
+                    };
+                    match next_chunk {
                         Some(Ok(chunk)) => {
                             let frames = decoder.push(&chunk);
                             if !frames.is_empty() {
@@ -362,13 +384,19 @@ impl ModelProvider for AnthropicProvider {
                                     }
                                     continue;
                                 }
-                                return Some((events, (bytes, decoder, state, finished)));
+                                return Some((
+                                    events,
+                                    (bytes, decoder, state, finished, idle_timeout, idle_secs),
+                                ));
                             }
                         }
                         Some(Err(e)) => {
                             let ev =
                                 vec![Err(ProviderError::Network(format!("stream error: {e}")))];
-                            return Some((ev, (bytes, decoder, state, true)));
+                            return Some((
+                                ev,
+                                (bytes, decoder, state, true, idle_timeout, idle_secs),
+                            ));
                         }
                         None => {
                             let frames = decoder.finish();
@@ -390,13 +418,16 @@ impl ModelProvider for AnthropicProvider {
                                     }));
                                 }
                             }
-                            return Some((events, (bytes, decoder, state, true)));
+                            return Some((
+                                events,
+                                (bytes, decoder, state, true, idle_timeout, idle_secs),
+                            ));
                         }
                     }
                 }
             },
         )
-        .flat_map(futures::stream::iter);
+        .flat_map(futures_util::stream::iter);
         Ok(Box::pin(output))
     }
 }
@@ -604,12 +635,16 @@ fn convert_messages(messages: &[Message], current_model: &str) -> Vec<Value> {
             ),
         );
     }
-    if let Some((_, blocks)) = merged.last_mut()
-        && let Some(last) = blocks.last_mut()
-    {
-        let ty = last.get("type").and_then(|v| v.as_str()).unwrap_or("");
-        if matches!(ty, "text" | "tool_result" | "image") {
-            last["cache_control"] = json!({"type": "ephemeral"});
+    if let Some((_, blocks)) = merged.last_mut() {
+        for block in blocks.iter_mut().rev() {
+            let ty = block.get("type").and_then(|v| v.as_str()).unwrap_or("");
+            if matches!(ty, "thinking" | "redacted_thinking") {
+                continue;
+            }
+            if matches!(ty, "text" | "tool_result" | "image" | "tool_use") {
+                block["cache_control"] = json!({"type": "ephemeral"});
+            }
+            break;
         }
     }
     // System-role blocks embedded in the message list are rare; fold them into
@@ -750,6 +785,11 @@ impl StreamState {
                                 ..Default::default()
                             };
                             acc.text.push_str(initial);
+                            if !initial.is_empty() {
+                                out.push(Ok(StreamEvent::ThinkingDelta {
+                                    text: initial.to_string(),
+                                }));
+                            }
                             self.thinking.insert(index, acc);
                         }
                         "redacted_thinking" => {
@@ -910,9 +950,15 @@ impl StreamState {
                         "authentication_error" | "permission_error" => {
                             ProviderError::Authentication(message)
                         }
+                        "request_too_large" => ProviderError::ContextLengthExceeded(message),
                         "invalid_request_error" => {
                             let lower = message.to_ascii_lowercase();
-                            if lower.contains("prompt is too long") || lower.contains("context") {
+                            if lower.contains("prompt is too long")
+                                || lower.contains("context_length")
+                                || lower.contains("too many tokens")
+                                || lower.contains("maximum context")
+                                || lower.contains("context")
+                            {
                                 ProviderError::ContextLengthExceeded(message)
                             } else {
                                 ProviderError::InvalidRequest(message)
@@ -1142,5 +1188,56 @@ mod tests {
         assert_eq!(st.usage.cache_read_tokens, 100);
         assert_eq!(st.usage.cache_write_tokens, 5);
         assert_eq!(st.usage.output_tokens, 42);
+    }
+
+    #[test]
+    fn emits_initial_thinking_and_classifies_request_too_large_and_skips_thinking_cache_breakpoint()
+    {
+        let mut st = StreamState::default();
+        let frames = vec![
+            SseFrame {
+                event: Some("content_block_start".into()),
+                data: r#"{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"initial thought"}}"#.into(),
+            },
+            SseFrame {
+                event: Some("error".into()),
+                data: r#"{"type":"error","error":{"type":"request_too_large","message":"request body exceeds limit"}}"#.into(),
+            },
+        ];
+        let (events, done) = st.handle_frames(frames);
+        assert!(done);
+        assert!(matches!(
+            &events[0],
+            Ok(StreamEvent::ThinkingDelta { text }) if text == "initial thought"
+        ));
+        assert!(matches!(
+            &events[1],
+            Err(ProviderError::ContextLengthExceeded(_))
+        ));
+
+        // Message cache breakpoint must skip trailing thinking blocks.
+        let msgs = convert_messages(
+            &[
+                Message::user("hi"),
+                Message::new(
+                    Role::Assistant,
+                    vec![
+                        ContentBlock::Text {
+                            text: "answer".into(),
+                        },
+                        ContentBlock::Thinking {
+                            text: "thought".into(),
+                            signature: Some("sig".into()),
+                            redacted: None,
+                            model: Some("claude-opus-5-5".into()),
+                        },
+                    ],
+                ),
+            ],
+            "claude-opus-5-5",
+        );
+        let blocks = msgs[1]["content"].as_array().unwrap();
+        assert_eq!(blocks[0]["cache_control"]["type"], "ephemeral");
+        assert!(blocks[1].get("cache_control").is_none());
     }
 }

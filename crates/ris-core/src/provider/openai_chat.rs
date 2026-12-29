@@ -2,10 +2,10 @@ use super::error::{ProviderError, parse_retry_after};
 use super::sse::SseDecoder;
 use super::{
     ContentBlock, Message, ModelProvider, ModelRequest, ModelStream, Role, StopReason, StreamEvent,
-    default_http_client,
+    default_http_client, resolve_stream_idle_timeout,
 };
 use async_trait::async_trait;
-use futures::StreamExt;
+use futures_util::StreamExt;
 use ris_wire::{ModelInfo, Usage};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
@@ -32,6 +32,8 @@ pub struct OpenAiChatConfig {
     /// provider's native request field.
     pub effort: Option<String>,
     pub extra_headers: Vec<(String, String)>,
+    /// Per-stream idle watchdog timeout in seconds (defaults to 300s when `None` or `0`).
+    pub stream_idle_timeout_secs: Option<u64>,
     pub models: Vec<ModelInfo>,
 }
 
@@ -49,6 +51,7 @@ impl OpenAiChatConfig {
             thinking: true,
             effort: None,
             extra_headers: Vec::new(),
+            stream_idle_timeout_secs: None,
             models,
         }
     }
@@ -329,10 +332,13 @@ impl ModelProvider for OpenAiChatProvider {
         for (k, v) in &self.cfg.extra_headers {
             req = req.header(k.as_str(), v.as_str());
         }
-        let resp = req
-            .json(&body)
-            .send()
+        let idle_timeout = resolve_stream_idle_timeout(self.cfg.stream_idle_timeout_secs);
+        let idle_secs = idle_timeout.as_secs().max(1);
+        let resp = tokio::time::timeout(idle_timeout, req.json(&body).send())
             .await
+            .map_err(|_| ProviderError::StreamIdle {
+                timeout_secs: idle_secs,
+            })?
             .map_err(|e| ProviderError::Network(format!("request failed: {e}")))?;
         let status = resp.status();
         if !status.is_success() {
@@ -341,7 +347,12 @@ impl ModelProvider for OpenAiChatProvider {
                     .get("retry-after")
                     .and_then(|v| v.to_str().ok()),
             );
-            let text = resp.text().await.unwrap_or_default();
+            let text = tokio::time::timeout(idle_timeout, resp.text())
+                .await
+                .map_err(|_| ProviderError::StreamIdle {
+                    timeout_secs: idle_secs,
+                })?
+                .unwrap_or_default();
             return Err(ProviderError::from_http_status(
                 status.as_u16(),
                 &text,
@@ -355,14 +366,25 @@ impl ModelProvider for OpenAiChatProvider {
             ..Default::default()
         };
         let byte_stream = resp.bytes_stream();
-        let output = futures::stream::unfold(
-            (byte_stream, decoder, state, false),
-            |(mut bytes, mut decoder, mut state, done)| async move {
+        let output = futures_util::stream::unfold(
+            (byte_stream, decoder, state, false, idle_timeout, idle_secs),
+            |(mut bytes, mut decoder, mut state, done, idle_timeout, idle_secs)| async move {
                 if done {
                     return None;
                 }
                 loop {
-                    match bytes.next().await {
+                    let next_chunk = match tokio::time::timeout(idle_timeout, bytes.next()).await {
+                        Ok(item) => item,
+                        Err(_) => {
+                            return Some((
+                                vec![Err(ProviderError::StreamIdle {
+                                    timeout_secs: idle_secs,
+                                })],
+                                (bytes, decoder, state, true, idle_timeout, idle_secs),
+                            ));
+                        }
+                    };
+                    match next_chunk {
                         Some(Ok(chunk)) => {
                             let frames = decoder.push(&chunk);
                             if !frames.is_empty() {
@@ -373,13 +395,16 @@ impl ModelProvider for OpenAiChatProvider {
                                     }
                                     continue;
                                 }
-                                return Some((events, (bytes, decoder, state, finished)));
+                                return Some((
+                                    events,
+                                    (bytes, decoder, state, finished, idle_timeout, idle_secs),
+                                ));
                             }
                         }
                         Some(Err(e)) => {
                             return Some((
                                 vec![Err(ProviderError::Network(format!("stream error: {e}")))],
-                                (bytes, decoder, state, true),
+                                (bytes, decoder, state, true, idle_timeout, idle_secs),
                             ));
                         }
                         None => {
@@ -398,13 +423,16 @@ impl ModelProvider for OpenAiChatProvider {
                                 }
                                 state.finished = true;
                             }
-                            return Some((events, (bytes, decoder, state, true)));
+                            return Some((
+                                events,
+                                (bytes, decoder, state, true, idle_timeout, idle_secs),
+                            ));
                         }
                     }
                 }
             },
         )
-        .flat_map(futures::stream::iter);
+        .flat_map(futures_util::stream::iter);
         Ok(Box::pin(output))
     }
 }

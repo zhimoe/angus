@@ -8,12 +8,9 @@ description.workspace = true
 [features]
 default = ["client"]
 client = [
-    "dep:bytes",
-    "dep:futures",
+    "dep:futures-util",
     "dep:reqwest",
     "dep:thiserror",
-    "dep:tokio",
-    "dep:tokio-util",
 ]
 
 [dependencies]
@@ -22,12 +19,9 @@ serde.workspace = true
 serde_json.workspace = true
 uuid.workspace = true
 
-bytes = { workspace = true, optional = true }
-futures = { workspace = true, optional = true }
+futures-util = { workspace = true, optional = true }
 reqwest = { workspace = true, optional = true }
 thiserror = { workspace = true, optional = true }
-tokio = { workspace = true, optional = true }
-tokio-util = { workspace = true, optional = true }
 
 [lints]
 workspace = true

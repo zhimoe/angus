@@ -2,7 +2,7 @@ use super::client::{McpCallResult, McpClient, McpPrompt, McpResource, McpTool};
 use super::config::McpServerConfig;
 use super::error::McpError;
 use super::transport::{HttpTransport, NotificationSink, StdioTransport, Transport};
-use futures::future::join_all;
+use futures_util::future::join_all;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, RwLock};

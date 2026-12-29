@@ -1,5 +1,5 @@
 use async_trait::async_trait;
-use futures::StreamExt;
+use futures_util::StreamExt;
 use ris_tui::TuiHost;
 use ris_wire::*;
 use ris_wire::{ClientError, RisClient};

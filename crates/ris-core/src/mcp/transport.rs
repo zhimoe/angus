@@ -1,7 +1,7 @@
 use super::config::McpServerConfig;
 use super::error::{McpError, rpc_error_from_value};
 use async_trait::async_trait;
-use futures::StreamExt;
+use futures_util::StreamExt;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::process::Stdio;

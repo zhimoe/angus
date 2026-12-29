@@ -7,11 +7,14 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 
-/// Matches a `.git` path component embedded in a shell word (e.g. `.git/config`,
+/// Matches a `.git` path component or user Git config (`~/.gitconfig`,
+/// `~/.config/git`) embedded in a shell word (e.g. `.git/config`,
 /// `--file=.git/config`, or an inline script argument).
 static GIT_METADATA_WORD_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)(?:^|[^A-Za-z0-9_.-])\.git(?:/|$|[^A-Za-z0-9_.-])")
-        .expect("valid git metadata regex")
+    Regex::new(
+        r"(?i)(?:^|[^A-Za-z0-9_.-])(?:\.git|\.gitconfig|\.config/git)(?:/|$|[^A-Za-z0-9_.-])",
+    )
+    .expect("valid git metadata regex")
 });
 
 /// Returns `true` if `path` points at or inside a `.git` metadata directory or
@@ -786,6 +789,72 @@ fn segment_references_git(words: &[String]) -> bool {
     words.iter().any(|w| is_git_metadata_path(w))
 }
 
+/// Strictly stdout-only utilities that cannot mutate files on disk without a
+/// top-level shell redirection (which is checked separately before command
+/// splitting). Used to avoid false positives on read-only `find -exec` queries
+/// like `find . -not -path './.git/*' -exec cat {} +`.
+fn is_strictly_read_only_find_exec_cmd(cmd: &str) -> bool {
+    matches!(
+        cmd,
+        "cat"
+            | "wc"
+            | "head"
+            | "tail"
+            | "grep"
+            | "egrep"
+            | "fgrep"
+            | "rg"
+            | "stat"
+            | "file"
+            | "ls"
+            | "du"
+            | "sha256sum"
+            | "shasum"
+            | "md5"
+            | "md5sum"
+            | "cksum"
+            | "basename"
+            | "dirname"
+            | "readlink"
+            | "realpath"
+            | "echo"
+            | "printf"
+            | "nl"
+            | "tr"
+            | "cut"
+            | "diff"
+            | "cmp"
+    )
+}
+
+fn find_invocation_mutates(args: &[String]) -> bool {
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].to_ascii_lowercase().as_str() {
+            "-delete" => return true,
+            "-exec" | "-execdir" | "-ok" | "-okdir" => {
+                let start = i + 1;
+                let mut end = start;
+                while end < args.len() && args[end] != ";" && args[end] != "+" {
+                    end += 1;
+                }
+                let sub = &args[start..end];
+                let sub_idx = skip_command_wrappers(sub);
+                if sub_idx >= sub.len()
+                    || !is_strictly_read_only_find_exec_cmd(&command_base(&sub[sub_idx]))
+                {
+                    return true;
+                }
+                i = end.saturating_add(1);
+                continue;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    false
+}
+
 fn is_mutating_shell_invocation(words: &[String]) -> bool {
     if words.is_empty() {
         return false;
@@ -813,12 +882,7 @@ fn is_mutating_shell_invocation(words: &[String]) -> bool {
             return in_place || interpreter_write_markers(&segment);
         }
         "find" => {
-            return args.iter().any(|a| {
-                matches!(
-                    a.to_ascii_lowercase().as_str(),
-                    "-delete" | "-exec" | "-execdir" | "-ok" | "-okdir"
-                )
-            });
+            return find_invocation_mutates(args);
         }
         _ => {}
     }
@@ -1145,6 +1209,11 @@ mod tests {
             "node -e \"fs.writeFileSync('.git/config', 'x')\"",
             "eval 'echo bad >> .git/config'",
             "find .git -exec rm {} +",
+            "find .git -name config -delete",
+            "find .git -exec env rm {} +",
+            "find .git -exec cat {} + -exec rm {} +",
+            "find .git -exec sh -c 'echo x > .git/config' ;",
+            "find .git -exec sort -o .git/config {} +",
             "dd if=/dev/zero of=.git/config",
         ] {
             assert!(
@@ -1162,6 +1231,9 @@ mod tests {
             "git config user.name",
             "cat .git/HEAD",
             "grep -rn TODO --exclude-dir=.git .",
+            "find . -name '*.go' -not -path './.git/*' -exec cat {} + | wc -l",
+            "find . -not -path './.git/*' -exec wc -l {} +",
+            "find . -not -path './.git/*' -exec grep -n TODO {} +",
             "python3 -c \"print(open('.git/HEAD').read())\"",
         ] {
             assert!(

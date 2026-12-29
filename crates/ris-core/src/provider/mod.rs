@@ -22,7 +22,7 @@ pub use types::{
 };
 
 use async_trait::async_trait;
-use futures::{Stream, StreamExt};
+use futures_util::{Stream, StreamExt};
 use ris_wire::{ModelInfo, ProviderModels, Usage};
 use std::collections::HashMap;
 use std::pin::Pin;
@@ -45,6 +45,19 @@ pub trait ModelProvider: Send + Sync {
         Ok(self.models())
     }
     async fn stream(&self, request: ModelRequest) -> Result<ModelStream, ProviderError>;
+}
+
+/// Default per-stream idle watchdog timeout (5 minutes). Active streams reset
+/// the deadline on every chunk read, so long turns and long responses never
+/// time out while making progress.
+pub const DEFAULT_STREAM_IDLE_TIMEOUT_SECS: u64 = 300;
+
+/// Resolve the effective per-stream idle watchdog duration for a provider.
+pub fn resolve_stream_idle_timeout(secs: Option<u64>) -> std::time::Duration {
+    let resolved = secs
+        .filter(|&s| s > 0)
+        .unwrap_or(DEFAULT_STREAM_IDLE_TIMEOUT_SECS);
+    std::time::Duration::from_secs(resolved)
 }
 
 /// Shared HTTP client reused by all network providers so TLS root
@@ -131,7 +144,7 @@ impl ProviderRegistry {
                 models,
             }
         });
-        futures::future::join_all(futs).await
+        futures_util::future::join_all(futs).await
     }
 }
 
@@ -176,7 +189,7 @@ mod tests {
         }
         async fn stream(&self, _request: ModelRequest) -> Result<ModelStream, ProviderError> {
             let _ = Message::user("x");
-            Ok(Box::pin(futures::stream::empty()))
+            Ok(Box::pin(futures_util::stream::empty()))
         }
     }
 

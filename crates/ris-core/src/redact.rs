@@ -76,10 +76,14 @@ static PEM_KEY_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----")
         .expect("valid pem regex")
 });
+static URL_CRED_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(https?|socks5h?)://([^:/\s@]+):([^/\s@]+)@")
+        .expect("valid url credential regex")
+});
 
 static OPEN_TOKEN_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r#"(?:sk-[A-Za-z0-9_-]*|AKIA[A-Z0-9]{0,15}|gh[pousr]_[A-Za-z0-9]*|github_pat_[A-Za-z0-9_]*|xox[baprs]-[A-Za-z0-9-]*|AIza[A-Za-z0-9_-]*|(?i:bearer)\s+[A-Za-z0-9._~+/-]*=*|(?i:(?:api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|client[_-]?secret|secret[_-]?key|private[_-]?key|password|passwd)\s*[:=]\s*["']?[^\s"';&,]*))$"#,
+        r#"(?:sk-[A-Za-z0-9_-]*|AKIA[A-Z0-9]{0,15}|gh[pousr]_[A-Za-z0-9]*|github_pat_[A-Za-z0-9_]*|xox[baprs]-[A-Za-z0-9-]*|AIza[A-Za-z0-9_-]*|(?i:bearer)\s+[A-Za-z0-9._~+/-]*=*|(?i:(?:https?|socks5h?)://(?:[^:/\s@]*|[^:/\s@]+:[^/\s@]*))|(?i:(?:api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|client[_-]?secret|secret[_-]?key|private[_-]?key|password|passwd)\s*[:=]\s*["']?[^\s"';&,]*))$"#,
     )
     .expect("valid open token regex")
 });
@@ -101,6 +105,10 @@ const TOKEN_STARTS: &[(&str, bool)] = &[
     ("AIza", false),
     ("bearer", true),
     ("-----BEGIN ", false),
+    ("http://", true),
+    ("https://", true),
+    ("socks5://", true),
+    ("socks5h://", true),
     ("api_key", true),
     ("api-key", true),
     ("apikey", true),
@@ -141,6 +149,9 @@ pub fn redact_secrets(input: &str) -> String {
         .into_owned();
     out = PREFIX_TOKEN_RE.replace_all(&out, REDACTED).into_owned();
     out = PEM_KEY_RE.replace_all(&out, REDACTED).into_owned();
+    out = URL_CRED_RE
+        .replace_all(&out, format!("$1://$2:{REDACTED}@"))
+        .into_owned();
     for secret in snapshot_literal_secrets() {
         if out.contains(&secret) {
             out = out.replace(&secret, REDACTED);
@@ -248,25 +259,54 @@ impl StreamRedactor {
             hold(&raw, key, false, &mut cut);
         }
         if cut < raw.len() {
-            for re in [
-                &*SK_KEY_RE,
-                &*BEARER_RE,
-                &*ASSIGN_RE,
-                &*PREFIX_TOKEN_RE,
-                &*PEM_KEY_RE,
-            ] {
-                for m in re.find_iter(&raw) {
-                    if m.start() < cut && cut < m.end() {
-                        cut = m.start();
+            // Never cut through an already complete match. Lowering `cut` can move
+            // it into an earlier overlapping match, so iterate to a fixed point.
+            loop {
+                let mut changed = false;
+                for re in [
+                    &*SK_KEY_RE,
+                    &*BEARER_RE,
+                    &*ASSIGN_RE,
+                    &*PREFIX_TOKEN_RE,
+                    &*PEM_KEY_RE,
+                    &*URL_CRED_RE,
+                ] {
+                    for m in re.find_iter(&raw) {
+                        if m.start() < cut && cut < m.end() {
+                            cut = m.start();
+                            changed = true;
+                        }
                     }
                 }
-            }
-            for key in global_secrets.iter().chain(self.extra_secrets.iter()) {
-                if let Some(i) = raw.rfind(key)
-                    && i < cut
-                    && i + key.len() > cut
-                {
-                    cut = i;
+                for key in global_secrets.iter().chain(self.extra_secrets.iter()) {
+                    if key.is_empty() {
+                        continue;
+                    }
+                    while cut > 0 {
+                        let mut lo = cut.saturating_sub(key.len() - 1);
+                        while lo > 0 && !raw.is_char_boundary(lo) {
+                            lo -= 1;
+                        }
+                        let mut hi = (cut + key.len() - 1).min(raw.len());
+                        while hi < raw.len() && !raw.is_char_boundary(hi) {
+                            hi += 1;
+                        }
+                        if hi.saturating_sub(lo) < key.len() {
+                            break;
+                        }
+                        let Some(off) = raw[lo..hi].find(key.as_str()) else {
+                            break;
+                        };
+                        let start = lo + off;
+                        if start >= cut {
+                            break;
+                        }
+                        cut = start;
+                        changed = true;
+                    }
+                }
+                if !changed {
+                    break;
                 }
             }
         }
@@ -563,5 +603,52 @@ mod tests {
         assert!(!out.contains("hunter22_secret"), "{out}");
         assert!(out.contains("password=[REDACTED]"), "{out}");
         assert!(out.contains("done"), "{out}");
+    }
+
+    #[test]
+    fn stream_redactor_holds_url_credentials_and_overlapping_secrets_across_arbitrary_splits() {
+        let samples = [
+            "connect https://alice:s3cr3tpass@db.example.com:5432/app ok",
+            "proxy socks5h://bob:topsecret99@proxy.example.com:1080 done",
+            "overlap custom-secret-alpha-1234 and sk-abc1234567890xyz end",
+            "中文前缀 https://user:密码123456@example.org/path 中文后缀",
+            "Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig and http://u:pw987654@host/",
+        ];
+        let extras = vec![
+            "custom-secret-alpha-1234".to_string(),
+            "alpha-1234 and sk-abc".to_string(),
+        ];
+        for sample in samples {
+            let mut single = StreamRedactor::with_secrets(extras.clone());
+            let mut expected = single.push(sample);
+            expected.push_str(&single.flush());
+            // Redaction must be idempotent.
+            assert_eq!(
+                redact_secrets(&expected),
+                expected,
+                "not idempotent: {expected}"
+            );
+            assert!(!expected.contains("s3cr3tpass"), "{expected}");
+            assert!(!expected.contains("topsecret99"), "{expected}");
+            assert!(!expected.contains("pw987654"), "{expected}");
+            assert!(!expected.contains("密码123456"), "{expected}");
+            assert!(!expected.contains("sk-abc1234567890xyz"), "{expected}");
+
+            // Test every 1-char, 2-char, and 3-char chunk size across UTF-8 boundaries.
+            let chars: Vec<char> = sample.chars().collect();
+            for step in [1usize, 2, 3, 5, 7] {
+                let mut stream = StreamRedactor::with_secrets(extras.clone());
+                let mut out = String::new();
+                for chunk in chars.chunks(step) {
+                    let s: String = chunk.iter().collect();
+                    out.push_str(&stream.push(&s));
+                }
+                out.push_str(&stream.flush());
+                assert_eq!(
+                    out, expected,
+                    "chunk size {step} diverged for sample {sample:?}"
+                );
+            }
+        }
     }
 }

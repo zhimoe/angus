@@ -381,3 +381,42 @@ fn find_matching_close(s: &str, open_idx: usize, open_ch: char, close_ch: char) 
     }
     None
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn select_json_path_never_panics_on_adversarial_selectors_or_unicode() {
+        let docs = [
+            json!(null),
+            json!([1, 2, {"中文": "值", "items": [{"a": 1, "b": "x"}]}]),
+            json!({"a": {"b": [{"c": [true, false, "hello"]}]}}),
+        ];
+        let selectors = [
+            "",
+            ".",
+            "...",
+            "[",
+            "]",
+            "[[[[",
+            "a[0:999999999999999999999]",
+            "a[-999999999:-1]",
+            "items[0:5].{k:中文,bad:[}",
+            "a.b[0].c[0:2]",
+            "[2].中文",
+            "a.\"unterminated",
+            "a.'unterminated",
+            "{a:b:c}",
+            "a[,b,]",
+            "[[0]][0:0]",
+        ];
+        for doc in &docs {
+            for sel in selectors {
+                let _ = select_json_path(doc, sel);
+            }
+        }
+        assert_eq!(select_json_path(&docs[1], "[2].中文"), Some(json!("值")));
+    }
+}

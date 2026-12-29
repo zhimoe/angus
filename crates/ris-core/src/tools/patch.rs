@@ -618,7 +618,7 @@ mod tests {
                 _: SubagentRequest,
                 _: crate::tools::ProgressFn,
                 _: CancellationToken,
-            ) -> Result<String, String> {
+            ) -> Result<crate::tools::SubagentOutcome, String> {
                 Err("nope".into())
             }
             async fn ask_user(&self, _: String, _: Vec<String>) -> Result<String, String> {

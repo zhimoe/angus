@@ -2682,6 +2682,7 @@ impl App {
             }
             ActionResult::GoalState(res) => match res {
                 Ok(Some(goal)) => {
+                    let goal = *goal;
                     let is_terminal = goal.status.is_terminal();
                     self.session.active_goal = Some(goal.clone());
                     if is_terminal || !self.running {

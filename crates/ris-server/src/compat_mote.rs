@@ -30,6 +30,9 @@ pub(crate) fn router(state: Arc<ServerState>) -> Router<Arc<ServerState>> {
 
     Router::new()
         .route("/api/v1/capabilities", get(capabilities))
+        .route("/api/v1/pending", get(crate::list_pending))
+        .route("/api/v1/approvals/{request_id}", post(approve_mote_by_id))
+        .route("/api/v1/asks/{request_id}", post(answer_mote_by_id))
         .route("/api/v1/diagnostics", get(crate::get_diagnostics))
         .route("/api/v1/models", get(crate::get_models))
         .route(
@@ -62,6 +65,11 @@ pub(crate) fn router(state: Arc<ServerState>) -> Router<Arc<ServerState>> {
                 .post(crate::start_goal)
                 .delete(crate::stop_goal),
         )
+        .route(
+            "/api/v1/sessions/{id}/goal/recovery",
+            get(crate::get_goal_recovery),
+        )
+        .route("/api/v1/sessions/{id}/goal/stop", post(crate::stop_goal))
         .route("/api/v1/sessions/{id}/runs", get(crate::list_runs))
         .route(
             "/api/v1/sessions/{id}/runs/{turn_id}/retry",
@@ -99,7 +107,7 @@ pub(crate) fn router(state: Arc<ServerState>) -> Router<Arc<ServerState>> {
         .with_state(state)
 }
 
-async fn capabilities() -> Json<serde_json::Value> {
+pub(crate) async fn capabilities() -> Json<serde_json::Value> {
     Json(json!({
         "engine": "ris",
         "compat": "mote-v1",
@@ -112,6 +120,9 @@ async fn capabilities() -> Json<serde_json::Value> {
             "queue_revision": true,
             "approvals": true,
             "questions": true,
+            "interactions.pending": true,
+            "goal": true,
+            "goal.recovery": true,
             "sse": true,
             "artifacts": true,
             "rewind": true,
@@ -120,6 +131,63 @@ async fn capabilities() -> Json<serde_json::Value> {
             "structured_output": true
         }
     }))
+}
+
+#[derive(Deserialize)]
+struct MoteApprovalDecisionBody {
+    #[serde(default)]
+    choice: Option<ApprovalChoice>,
+    #[serde(default)]
+    approved: Option<bool>,
+    #[serde(default)]
+    always_allow: bool,
+}
+
+async fn approve_mote_by_id(
+    State(state): State<Arc<ServerState>>,
+    Path(request_id): Path<String>,
+    Json(body): Json<MoteApprovalDecisionBody>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let choice = if let Some(c) = body.choice {
+        c
+    } else if body.approved == Some(true) {
+        if body.always_allow {
+            ApprovalChoice::AllowSession
+        } else {
+            ApprovalChoice::AllowOnce
+        }
+    } else {
+        ApprovalChoice::Deny
+    };
+    let sid = state
+        .runtime
+        .resolve_approval_by_id(RequestId::from(request_id), choice)
+        .await?;
+    Ok(Json(json!({"ok": true, "session_id": sid})))
+}
+
+#[derive(Deserialize)]
+struct MoteAskBody {
+    #[serde(default)]
+    answer: Option<String>,
+    #[serde(default)]
+    answers: Option<Vec<String>>,
+}
+
+async fn answer_mote_by_id(
+    State(state): State<Arc<ServerState>>,
+    Path(request_id): Path<String>,
+    Json(body): Json<MoteAskBody>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let answer = body
+        .answer
+        .or_else(|| body.answers.map(|a| a.join(", ")))
+        .unwrap_or_default();
+    let sid = state
+        .runtime
+        .resolve_question_by_id(RequestId::from(request_id), answer)
+        .await?;
+    Ok(Json(json!({"ok": true, "session_id": sid})))
 }
 
 #[derive(Deserialize, Default)]

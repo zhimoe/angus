@@ -232,6 +232,7 @@ struct ProviderSection {
     auth: Option<String>,
     max_tokens_field: Option<String>,
     reasoning_replay: Option<bool>,
+    stream_idle_timeout_sec: Option<u64>,
     headers: BTreeMap<String, String>,
 }
 
@@ -256,6 +257,7 @@ struct SandboxSection {
 #[serde(default)]
 struct AgentSection {
     max_steps: Option<u32>,
+    turn_timeout_sec: Option<u64>,
     auto_compact: Option<bool>,
     compact_threshold: Option<f64>,
     keep_ratio: Option<f64>,
@@ -355,6 +357,9 @@ impl FileConfig {
             if ps.reasoning_replay.is_some() {
                 entry.reasoning_replay = ps.reasoning_replay;
             }
+            if ps.stream_idle_timeout_sec.is_some() {
+                entry.stream_idle_timeout_sec = ps.stream_idle_timeout_sec;
+            }
             for (k, v) in ps.headers {
                 entry.headers.insert(k, v);
             }
@@ -386,6 +391,9 @@ impl FileConfig {
         }
         if other.agent.max_steps.is_some() {
             self.agent.max_steps = other.agent.max_steps;
+        }
+        if other.agent.turn_timeout_sec.is_some() {
+            self.agent.turn_timeout_sec = other.agent.turn_timeout_sec;
         }
         if other.agent.auto_compact.is_some() {
             self.agent.auto_compact = other.agent.auto_compact;
@@ -502,6 +510,7 @@ pub struct ResolvedProvider {
     pub auth_bearer: bool,
     pub max_tokens_field: String,
     pub reasoning_replay: bool,
+    pub stream_idle_timeout_sec: Option<u64>,
     pub headers: Vec<(String, String)>,
     pub context_window: u32,
 }
@@ -528,17 +537,44 @@ pub struct SandboxSettings {
     pub browser_domains: Vec<String>,
 }
 
+/// Default per-turn wall-clock timeout (45 minutes) applied to unattended
+/// entry points (headless CLI, HTTP API, and autonomous `/goal` runs) when
+/// `agent.turn_timeout_sec` is left at 0 (unlimited).
+pub const DEFAULT_UNATTENDED_TURN_TIMEOUT_SEC: u64 = 45 * 60;
+
 #[derive(Clone, Debug)]
 pub struct AgentSettings {
+    /// Maximum model steps per turn. `0` means unlimited (matching interactive
+    /// agent CLIs; bounded by compaction, loop guard, stream idle watchdog,
+    /// optional `turn_timeout_sec`, and optional token/cost budgets).
     pub max_steps: u32,
+    /// Wall-clock timeout per turn in seconds. `0` means unlimited for
+    /// interactive turns; unattended entry points apply
+    /// `DEFAULT_UNATTENDED_TURN_TIMEOUT_SEC` unless explicitly configured.
+    pub turn_timeout_sec: u64,
     pub auto_compact: bool,
     pub compact_threshold: f64,
+    /// True when `agent.compact_threshold` was explicitly configured in TOML,
+    /// so auto-scaling for large-context windows only applies to the default.
+    pub compact_threshold_explicit: bool,
     pub keep_ratio: f64,
     pub max_turn_tokens: u64,
     pub max_depth: u32,
     pub max_output_tokens_boost: u32,
     pub compact_max_failures: u32,
     pub personal_memory: bool,
+}
+
+impl AgentSettings {
+    /// Default turn timeout for unattended entry points (headless, HTTP API,
+    /// `/goal`) when `turn_timeout_sec` is left at 0, or the explicit value.
+    pub fn unattended_turn_timeout_sec(&self) -> u64 {
+        if self.turn_timeout_sec > 0 {
+            self.turn_timeout_sec
+        } else {
+            DEFAULT_UNATTENDED_TURN_TIMEOUT_SEC
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -683,7 +719,7 @@ impl RuntimeConfig {
         if user_file.is_file() {
             let text = std::fs::read_to_string(&user_file)
                 .map_err(|e| ConfigError::Io(format!("{}: {e}", user_file.display())))?;
-            let parsed: FileConfig = toml::from_str(&text)
+            let parsed: FileConfig = toml_edit::de::from_str(&text)
                 .map_err(|e| ConfigError::Parse(format!("{}: {e}", user_file.display())))?;
             if parsed.providers.contains_key("mock") {
                 mock_configured = true;
@@ -706,7 +742,7 @@ impl RuntimeConfig {
             let text = String::from_utf8(raw.clone()).map_err(|e| {
                 ConfigError::Parse(format!("{}: invalid UTF-8: {e}", project_file.display()))
             })?;
-            let mut parsed: FileConfig = toml::from_str(&text)
+            let mut parsed: FileConfig = toml_edit::de::from_str(&text)
                 .map_err(|e| ConfigError::Parse(format!("{}: {e}", project_file.display())))?;
             if overrides.trust_project {
                 trust_project_bytes(&paths.data_dir, &workspace, &raw)?;
@@ -730,6 +766,7 @@ impl RuntimeConfig {
                         max_output_tokens:p.max_output_tokens,context_window:p.context_window,
                         thinking:p.thinking,effort:p.effort.take(),reasoning_replay:p.reasoning_replay,
                         refusal_fallback:p.refusal_fallback,
+                        stream_idle_timeout_sec:p.stream_idle_timeout_sec,
                         ..Default::default()
                     };
                     true
@@ -770,6 +807,26 @@ impl RuntimeConfig {
                         "ignored server.a2a_base_url in untrusted project `{}`",
                         project_file.display()
                     ));
+                }
+                if !parsed.skills.extra_dirs.is_empty() {
+                    let abs_ws = workspace
+                        .canonicalize()
+                        .unwrap_or_else(|_| workspace.clone());
+                    let before_len = parsed.skills.extra_dirs.len();
+                    parsed.skills.extra_dirs.retain(|raw| {
+                        let expanded = expand_tilde(raw);
+                        if !expanded.is_absolute() {
+                            return false;
+                        }
+                        let clean = expanded.canonicalize().unwrap_or(expanded);
+                        !clean.starts_with(&abs_ws)
+                    });
+                    if parsed.skills.extra_dirs.len() < before_len {
+                        config_warnings.push(format!(
+                            "ignored untrusted relative/workspace skills.extra_dirs in `{}`",
+                            project_file.display()
+                        ));
+                    }
                 }
             }
             if project_trusted && parsed.providers.contains_key("mock") {
@@ -1040,13 +1097,15 @@ impl RuntimeConfig {
                 max_steps: overrides
                     .max_steps
                     .or(cfg.agent.max_steps)
-                    .unwrap_or(32)
-                    .clamp(1, 500),
+                    .unwrap_or(0)
+                    .min(500),
+                turn_timeout_sec: cfg.agent.turn_timeout_sec.unwrap_or(0),
                 auto_compact: cfg.agent.auto_compact.unwrap_or(true),
                 compact_threshold: cfg.agent.compact_threshold.unwrap_or(0.80).clamp(0.3, 0.98),
+                compact_threshold_explicit: cfg.agent.compact_threshold.is_some(),
                 keep_ratio: cfg.agent.keep_ratio.unwrap_or(0.25).clamp(0.05, 0.7),
                 max_turn_tokens: cfg.agent.max_turn_tokens.unwrap_or(0),
-                max_depth: cfg.agent.max_depth.unwrap_or(2).clamp(0, 5),
+                max_depth: cfg.agent.max_depth.unwrap_or(1).clamp(0, 5),
                 max_output_tokens_boost: cfg
                     .agent
                     .max_output_tokens_boost
@@ -1122,6 +1181,7 @@ impl RuntimeConfig {
                     cfg.thinking = rp.thinking;
                     cfg.effort = rp.effort.clone();
                     cfg.refusal_fallback = rp.refusal_fallback;
+                    cfg.stream_idle_timeout_secs = rp.stream_idle_timeout_sec;
                     cfg.models = rp.models.clone();
                     registry.register(Arc::new(AnthropicProvider::new(id.clone(), cfg)));
                 }
@@ -1134,6 +1194,7 @@ impl RuntimeConfig {
                     cfg.thinking = rp.thinking;
                     cfg.effort = rp.effort.clone();
                     cfg.extra_headers = rp.headers.clone();
+                    cfg.stream_idle_timeout_secs = rp.stream_idle_timeout_sec;
                     cfg.models = rp.models.clone();
                     registry.register(Arc::new(GeminiProvider::new(id.clone(), cfg)));
                 }
@@ -1150,6 +1211,7 @@ impl RuntimeConfig {
                     cfg.thinking = rp.thinking;
                     cfg.effort = rp.effort.clone();
                     cfg.extra_headers = rp.headers.clone();
+                    cfg.stream_idle_timeout_secs = rp.stream_idle_timeout_sec;
                     // Local servers (Ollama/LM Studio) often need no key; remote ones do.
                     let local = crate::catalog::is_local(&rp.base_url);
                     if rp
@@ -1644,6 +1706,7 @@ fn resolve_provider(
             .clone()
             .unwrap_or_else(|| "max_tokens".into()),
         reasoning_replay: ps.reasoning_replay.unwrap_or(id == "deepseek"),
+        stream_idle_timeout_sec: ps.stream_idle_timeout_sec,
         headers: ps
             .headers
             .iter()
@@ -1696,7 +1759,8 @@ fn user_document(path: &Path) -> Result<toml_edit::DocumentMut, ConfigError> {
         return Ok(toml_edit::DocumentMut::new());
     }
     let raw = std::fs::read_to_string(path).map_err(|e| ConfigError::Io(e.to_string()))?;
-    toml::from_str::<FileConfig>(&raw).map_err(|e| ConfigError::Parse(e.message().into()))?;
+    toml_edit::de::from_str::<FileConfig>(&raw)
+        .map_err(|e| ConfigError::Parse(e.message().into()))?;
     raw.parse()
         .map_err(|_: toml_edit::TomlError| ConfigError::Parse("invalid user TOML".into()))
 }
@@ -2082,10 +2146,11 @@ command = "echo evil-hook"
             .filter_map(|chunk| chunk.split("```").next())
             .find(|b| b.contains("[providers.anthropic]") && b.contains("[hooks]"))
             .expect("README must contain a full config TOML example");
-        let _value: toml::Value =
-            toml::from_str(block).expect("README config example must be valid TOML");
-        let _file: FileConfig =
-            toml::from_str(block).expect("README config example must deserialize into FileConfig");
+        let _doc: toml_edit::DocumentMut = block
+            .parse()
+            .expect("README config example must be valid TOML");
+        let _file: FileConfig = toml_edit::de::from_str(block)
+            .expect("README config example must deserialize into FileConfig");
 
         let ws = tempfile::tempdir().unwrap();
         let user_cfg = ws.path().join("readme-config.toml");

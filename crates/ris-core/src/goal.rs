@@ -27,12 +27,130 @@ struct GoalEntry {
 pub(crate) fn reconcile_goal_recovery(goal: &mut GoalState) -> bool {
     let interrupted = goal.status == GoalStatus::Running;
     if interrupted {
-        goal.status = GoalStatus::Blocked;
+        goal.status = GoalStatus::Interrupted;
         goal.last_error =
             Some("Runtime interrupted. Inspect changes and explicitly restart the goal.".into());
         goal.updated_at = now_ms();
     }
     interrupted
+}
+
+pub(crate) async fn read_git_output(workspace: &std::path::Path, args: &[&str]) -> Option<String> {
+    let null_path = if cfg!(windows) { "NUL" } else { "/dev/null" };
+    let mut cmd = tokio::process::Command::new("git");
+    cmd.arg("-c")
+        .arg(format!("core.hooksPath={null_path}"))
+        .arg("-c")
+        .arg("core.fsmonitor=false")
+        .arg("-C")
+        .arg(workspace)
+        .args(args)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
+    let out = tokio::time::timeout(std::time::Duration::from_secs(10), cmd.output())
+        .await
+        .ok()?
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if text.is_empty() { None } else { Some(text) }
+}
+
+fn short_commit(hash: &str) -> &str {
+    let trimmed = hash.trim();
+    if trimmed.len() > 8 {
+        &trimmed[..8]
+    } else {
+        trimmed
+    }
+}
+
+/// Inspect the live workspace against a persisted `GoalState` checkpoint
+/// without mutating files or replaying any action.
+pub async fn goal_recovery(
+    runtime: &Arc<AgentRuntime>,
+    session_id: &SessionId,
+) -> Result<Option<GoalRecoveryReport>, RuntimeError> {
+    let snap = runtime.snapshot(session_id).await?;
+    let Some(goal) = runtime.goal_status(session_id) else {
+        return Ok(None);
+    };
+    let workspace = std::path::PathBuf::from(&snap.meta.cwd);
+    let remaining_cycles = goal.max_cycles.saturating_sub(goal.cycle);
+    let remaining_cost_usd = goal
+        .max_cost_usd
+        .filter(|&c| c > 0.0)
+        .map(|cap| (cap - goal.total_cost_usd).max(0.0));
+    let can_resume =
+        goal.status != GoalStatus::Running && goal.status != GoalStatus::Completed && !snap.running;
+    let mut warnings = Vec::new();
+    let mut current_head = None;
+    let mut head_changed = false;
+    if let Some(head) = read_git_output(&workspace, &["rev-parse", "HEAD"]).await {
+        if let Some(base) = goal.base_commit.as_deref()
+            && !base.is_empty()
+            && base != head
+        {
+            head_changed = true;
+            warnings.push(format!(
+                "Workspace HEAD changed since goal checkpoint ({} -> {}); inspect diffs before resuming.",
+                short_commit(base),
+                short_commit(&head)
+            ));
+        }
+        current_head = Some(head);
+    }
+    let mut dirty_files = Vec::new();
+    if let Some(raw_status) = read_git_output(&workspace, &["status", "--porcelain"]).await {
+        for line in raw_status.lines() {
+            if line.len() < 4 {
+                continue;
+            }
+            let path = line[3..].trim();
+            if !path.is_empty() {
+                dirty_files.push(path.to_string());
+                if dirty_files.len() >= 32 {
+                    break;
+                }
+            }
+        }
+    }
+    if goal.status == GoalStatus::Interrupted {
+        warnings.push(
+            "The previous runtime process was interrupted; the goal was not automatically replayed. Inspect workspace changes before restarting or rebuilding."
+                .to_string(),
+        );
+    }
+    if let Some(ref action) = goal.last_external_action
+        && !action.trim().is_empty()
+    {
+        warnings.push(format!(
+            "Last recorded external/command action before stop: {action}. Verify external state to avoid duplicate side effects."
+        ));
+    }
+    if let Some(rem) = remaining_cost_usd
+        && rem <= 0.0
+    {
+        warnings.push(
+            "Original goal cost budget was exhausted; raise max_cost_usd or start a new goal to continue."
+                .to_string(),
+        );
+    }
+    Ok(Some(GoalRecoveryReport {
+        goal,
+        current_head,
+        head_changed,
+        dirty_files,
+        remaining_cost_usd,
+        remaining_cycles,
+        can_resume,
+        warnings,
+    }))
 }
 
 #[derive(Default)]
@@ -120,6 +238,7 @@ impl GoalManager {
         &self,
         session_id: &SessionId,
         spec: &GoalSpec,
+        base_commit: Option<String>,
     ) -> Result<(GoalState, CancellationToken), RuntimeError> {
         let goal_text = spec.goal.trim();
         if goal_text.is_empty() {
@@ -154,9 +273,13 @@ impl GoalManager {
             status: GoalStatus::Running,
             cycle: 0,
             max_cycles,
+            max_cost_usd: spec.max_cost_usd.filter(|v| *v > 0.0),
             total_steps: 0,
             total_tool_calls: 0,
             total_cost_usd: 0.0,
+            base_commit,
+            changed_files: Vec::new(),
+            last_external_action: None,
             milestones: Vec::new(),
             dead_ends: Vec::new(),
             last_verify_ok: false,
@@ -258,6 +381,69 @@ fn count_file_mutations(items: &[Item]) -> usize {
             _ => 0,
         })
         .sum()
+}
+
+fn extract_changed_files_from_items(items: &[Item]) -> Vec<String> {
+    let mut out = Vec::new();
+    for it in items {
+        if let ItemKind::ToolCall {
+            file_changes,
+            is_error: false,
+            ..
+        } = &it.kind
+        {
+            for fc in file_changes {
+                if !fc.path.is_empty() && !out.contains(&fc.path) {
+                    out.push(fc.path.clone());
+                }
+            }
+        }
+    }
+    out
+}
+
+fn extract_last_external_action_from_items(items: &[Item]) -> Option<String> {
+    let mut last = None;
+    for it in items {
+        if let ItemKind::ToolCall {
+            name, arguments, ..
+        } = &it.kind
+        {
+            match name.as_str() {
+                "shell" => {
+                    if let Some(cmd) = arguments.get("command").and_then(|v| v.as_str()) {
+                        let lower = cmd.to_ascii_lowercase();
+                        if lower.contains("push")
+                            || lower.contains("publish")
+                            || lower.contains("deploy")
+                            || lower.contains("curl ")
+                            || lower.contains("gh pr")
+                            || lower.contains("release")
+                        {
+                            last = Some(format!("shell: {}", ris_wire::preview_text(cmd, 90)));
+                        }
+                    }
+                }
+                "web_fetch" => {
+                    if let Some(u) = arguments.get("url").and_then(|v| v.as_str()) {
+                        last = Some(format!("web_fetch: {}", ris_wire::preview_text(u, 90)));
+                    }
+                }
+                "browser" => {
+                    if let Some(act) = arguments.get("action").and_then(|v| v.as_str())
+                        && matches!(act, "click" | "fill" | "press" | "open")
+                    {
+                        last = Some(format!("browser.{act}"));
+                    }
+                }
+                n if n.starts_with("mcp__") => {
+                    last = Some(n.to_string());
+                }
+                _ => {}
+            }
+        }
+    }
+    last
 }
 
 fn count_completed_todos(todos: &[TodoItem]) -> usize {
@@ -494,12 +680,12 @@ async fn drive_goal(
         }
         let prompt = if cycle == 1 {
             let mut p = format!(
-                "Autonomous goal (cycle 1/{max_cycles}):\n{}\n\nUse `update_plan` to break this into concrete steps, execute carefully, and verify your changes.",
+                "Autonomous goal (cycle 1/{max_cycles}):\n{}\n\n[Goal Mode Instructions]\n- Use `update_plan` to track concrete milestones and keep statuses accurate as you progress.\n- Batch independent `read`/`grep`/`glob` calls in parallel in one turn, chain related shell checks with `&&` or `;`, and split broad codebase surveys across 2-4 parallel `task(read_only: true)` subagents.\n- Make minimal, verified changes and do not stop until the full goal is achieved.",
                 spec.goal.trim()
             );
             if let Some(cmd) = &initial.verify_command {
                 p.push_str(&format!(
-                    "\nAcceptance verification command that must pass: `{cmd}`"
+                    "\n- Completion requires passing the verification gate: `{cmd}`."
                 ));
             }
             p
@@ -612,12 +798,19 @@ async fn drive_goal(
         };
 
         let cost_before = before_snap.meta.cost_usd;
+        let items_before_len = before_snap.items.len();
         let after_snap = runtime.snapshot(&session_id).await.unwrap_or(before_snap);
         let cycle_cost = (after_snap.meta.cost_usd - cost_before).max(0.0);
         let mutations_after = count_file_mutations(&after_snap.items);
         let completed_after = count_completed_todos(&after_snap.meta.todos);
         let made_progress =
             mutations_after > mutations_before || completed_after > completed_before;
+        let cycle_items = after_snap
+            .items
+            .get(items_before_len..)
+            .unwrap_or(&after_snap.items);
+        let changed_paths = extract_changed_files_from_items(cycle_items);
+        let last_external = extract_last_external_action_from_items(cycle_items);
 
         let updated = runtime
             .inner_goals()
@@ -625,6 +818,14 @@ async fn drive_goal(
                 s.total_cost_usd += cycle_cost;
                 s.total_steps = s.total_steps.saturating_add(turn_info.model_rounds);
                 s.total_tool_calls = s.total_tool_calls.saturating_add(turn_info.tool_calls);
+                for path in &changed_paths {
+                    if !s.changed_files.contains(path) && s.changed_files.len() < 32 {
+                        s.changed_files.push(path.clone());
+                    }
+                }
+                if let Some(ref ext) = last_external {
+                    s.last_external_action = Some(ext.clone());
+                }
                 if made_progress {
                     let delta_files = mutations_after.saturating_sub(mutations_before);
                     let delta_todos = completed_after.saturating_sub(completed_before);
@@ -871,9 +1072,13 @@ mod tests {
             status: GoalStatus::Running,
             cycle: 2,
             max_cycles: 8,
+            max_cost_usd: None,
             total_steps: 10,
             total_tool_calls: 15,
             total_cost_usd: 0.042,
+            base_commit: None,
+            changed_files: vec![],
+            last_external_action: None,
             milestones: vec!["cycle 1: +2 file edits, +1 plan steps done".into()],
             dead_ends: vec!["cycle 1 verify failed: test_login panicked".into()],
             last_verify_ok: false,

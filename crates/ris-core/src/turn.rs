@@ -2,7 +2,8 @@
 //! approvals, cancellation invariants, compaction and subagents.
 
 use crate::compaction::{
-    compact_session, compact_session_with_input_limit, prune_tool_results_aggressive,
+    compact_session, compact_session_with_input_limit, effective_compact_threshold,
+    prune_tool_results_aggressive,
 };
 use crate::context::build_messages;
 use crate::policy::{Decision, call_signature, session_grant_key};
@@ -15,11 +16,11 @@ use crate::shared::*;
 use crate::skills::assemble_instructions;
 use crate::store::{SessionEntryKind, active_path, sha256_hex};
 use crate::tools::{
-    PermissionDescriptor, ProgressFn, SubagentRequest, Tool, ToolContext, ToolError, ToolHost,
-    ToolOutcome, ToolOutput,
+    PermissionDescriptor, ProgressFn, SubagentOutcome, SubagentRequest, Tool, ToolContext,
+    ToolError, ToolHost, ToolOutcome, ToolOutput,
 };
 use async_trait::async_trait;
-use futures::StreamExt;
+use futures_util::StreamExt;
 use ris_wire::*;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -28,11 +29,20 @@ use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
 const MAX_INFER_ATTEMPTS: u32 = 4;
+const MAX_IDLE_RETRIES: u32 = 1;
 const MAX_STOP_HOOK_BLOCKS: u32 = 8;
 const MAX_OUTPUT_CONTINUATIONS: u32 = 3;
 const MAX_TRUNCATED_TOOL_RETRIES: u32 = 3;
+/// Default step budget for delegated subagents (matches Mote's 100-step cap
+/// with forced tool-free wrap-up on the final step).
+pub const DEFAULT_SUBAGENT_MAX_STEPS: u32 = 100;
+/// Soft wall-clock budget for delegated subagents: once exceeded after at least
+/// one step, tools are disabled and the subagent synthesizes its gathered
+/// evidence so a single straggler cannot stall the parent turn.
+const SUBAGENT_SOFT_WRAP_UP_SECS: u64 = 210;
 const OUTPUT_CONTINUATION_PROMPT: &str = "Your previous response was cut off at the model's maximum output token limit. Continue directly from where it stopped. Do not repeat text that was already produced, do not add any preamble, and finish the response.";
 const TRUNCATED_TOOL_ARGS_PROMPT: &str = "Your previous tool call arguments were truncated or malformed JSON (likely hitting the output token limit). Do NOT emit huge content in one tool call; instead split large changes into smaller `edit` / `apply_patch` calls or write in smaller chunks.";
+const SUBAGENT_FINAL_WRAP_UP_PROMPT: &str = "<system-reminder>You have reached the final step limit for this subagent task. Tools are now disabled. Synthesize all concrete evidence, file:line citations, and findings you have gathered so far into a complete, structured final report now.</system-reminder>";
 
 /// Tracks exact duplicate tool-call loops, repeated error fingerprints, and
 /// hot-file edit oscillation within a single turn.
@@ -148,6 +158,7 @@ pub struct TurnReport {
     pub model_rounds: u32,
     pub tool_calls: u32,
     pub cache_hit_tokens: u64,
+    pub tainted: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -233,6 +244,7 @@ impl TurnReport {
             model_rounds: 0,
             tool_calls: 0,
             cache_hit_tokens: 0,
+            tainted: false,
         }
     }
 }
@@ -245,6 +257,7 @@ struct PreparedStep {
     tools: Vec<ToolSpec>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_report(
     shared: &Arc<SharedSession>,
     timing: &TurnTiming,
@@ -253,6 +266,7 @@ fn build_report(
     cost_usd: f64,
     error: Option<String>,
     final_text: Option<String>,
+    tainted: bool,
 ) -> TurnReport {
     let st = shared.state.lock().unwrap();
     let mut ctx = st.context.clone();
@@ -276,6 +290,7 @@ fn build_report(
         model_rounds: timing.model_rounds,
         tool_calls: timing.tool_calls,
         cache_hit_tokens,
+        tainted,
     }
 }
 
@@ -369,22 +384,54 @@ fn estimate_tools_for_window(tools: &[ToolSpec], window: u64) -> u64 {
     }
 }
 
+fn has_ast_grep_cli() -> bool {
+    static HAS_AST_GREP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *HAS_AST_GREP.get_or_init(|| {
+        let Some(path_var) = std::env::var_os("PATH") else {
+            return false;
+        };
+        #[cfg(windows)]
+        let names = ["ast-grep.exe", "ast-grep.cmd", "ast-grep.bat"];
+        #[cfg(not(windows))]
+        let names = ["ast-grep"];
+        std::env::split_paths(&path_var).any(|dir| names.iter().any(|n| dir.join(n).is_file()))
+    })
+}
+
 fn visible_tools_for_step(shared: &SharedSession, control: &TurnControl) -> Vec<ToolSpec> {
     let discovered = shared.discovered_tools();
-    let mut specs = shared
-        .inner
-        .tools
-        .read()
-        .unwrap()
-        .specs_with_discovered(&discovered);
+    let mut specs = {
+        let tools = shared.inner.tools.read().unwrap();
+        if control.read_only {
+            tools.read_only_specs_with_discovered(&discovered)
+        } else {
+            tools.specs_with_discovered(&discovered)
+        }
+    };
     let hide_ask = ask_user_gated(shared, control);
     let hide_net = !shared.sandbox.policy().network;
-    if hide_ask || hide_net {
-        specs.retain(|s| {
-            !(hide_ask && s.name == "ask_user")
-                && !(hide_net && matches!(s.name.as_str(), "web_fetch" | "web_search" | "browser"))
-        });
-    }
+    let hide_browser = hide_net
+        || (shared.inner.config.sandbox.browser_domains.is_empty()
+            && std::env::var("RIS_BROWSER_DOMAINS")
+                .map(|v| v.trim().is_empty())
+                .unwrap_or(true));
+    let hide_ast = !has_ast_grep_cli();
+    let hide_use_skill = shared.skills.skills().is_empty() || control.depth > 0;
+    let hide_memory = !shared.inner.config.agent.personal_memory || control.depth > 0;
+    let hide_task = control.depth >= shared.inner.config.agent.max_depth;
+    let hide_subagent_root_only = control.depth > 0;
+    specs.retain(|s| {
+        let name = s.name.as_str();
+        !(hide_ask && name == "ask_user")
+            && !(hide_task && name == "task")
+            && !(hide_net && matches!(name, "web_fetch" | "web_search"))
+            && !(hide_browser && name == "browser")
+            && !(hide_ast && name == "ast_search")
+            && !(hide_use_skill && name == "use_skill")
+            && !(hide_memory && name == "memory")
+            && !(hide_subagent_root_only
+                && matches!(name, "search_sessions" | "publish_artifact" | "update_plan"))
+    });
     specs
 }
 
@@ -419,7 +466,38 @@ pub async fn run_turn(
     text: String,
     images: Vec<InputImage>,
 ) -> TurnReport {
-    let report = run_turn_inner(shared.clone(), control.clone(), text, images).await;
+    let timeout_secs = control
+        .timeout_secs
+        .unwrap_or(shared.inner.config.agent.turn_timeout_sec);
+    let timeout_guard = if timeout_secs > 0 {
+        let ctl = control.clone();
+        Some(tokio::spawn(async move {
+            tokio::select! {
+                biased;
+                _ = ctl.cancel.cancelled() => {}
+                _ = tokio::time::sleep(Duration::from_secs(timeout_secs)) => {
+                    ctl.set_timeout_cause(format!(
+                        "turn exceeded configured turn_timeout_sec ({timeout_secs}s)"
+                    ));
+                    ctl.cancel.cancel();
+                    ctl.cancel_brokers();
+                }
+            }
+        }))
+    } else {
+        None
+    };
+    let mut report = run_turn_inner(shared.clone(), control.clone(), text, images).await;
+    if let Some(handle) = timeout_guard {
+        handle.abort();
+    }
+    if report.status == TurnStatus::Cancelled
+        && let Some(cause) = control.timeout_cause()
+    {
+        emit_error_item(&shared, &control.turn_id, ItemStatus::Failed, &cause).await;
+        report.status = TurnStatus::Failed;
+        report.error = Some(cause);
+    }
     control.cancel_brokers();
     report
 }
@@ -469,6 +547,7 @@ async fn run_turn_inner(
             0.0,
             Some(msg),
             None,
+            false,
         );
     }
     let mut turn_reminders: Vec<String> = Vec::new();
@@ -490,8 +569,30 @@ async fn run_turn_inner(
         Some(turn_reminders.join("\n"))
     };
 
+    let title_candidate = text.clone();
     let turn_user_item = emit_user_item(&shared, &turn_id, text, images).await;
     let turn_user_entry_id = EntryId::from(turn_user_item.id.0);
+
+    // Auto-populate a concise session title from the first root user prompt
+    // when none has been explicitly set yet.
+    if control.depth == 0 {
+        let needs_title = {
+            let st = shared.state.lock().unwrap();
+            st.meta.parent.is_none() && st.meta.title.trim().is_empty()
+        };
+        if needs_title {
+            let derived = ris_wire::preview_text(title_candidate.trim(), 60);
+            if !derived.is_empty() {
+                let _ = shared
+                    .update_meta(|m| {
+                        if m.title.trim().is_empty() {
+                            m.title = derived.clone();
+                        }
+                    })
+                    .await;
+            }
+        }
+    }
 
     // Ensure background MCP startup has settled before the first inference step
     // builds tool schemas, while remaining responsive to user cancellation.
@@ -528,7 +629,11 @@ async fn run_turn_inner(
     let mut pending_continuation: Option<String> = None;
     let mut pending_nudge: Option<String> = None;
     let mut appending_final_text = false;
-    let max_steps = shared.inner.config.agent.max_steps;
+    let mut empty_subagent_retries = 0u32;
+    let mut force_no_tools_once = false;
+    let max_steps = control
+        .max_steps_override
+        .unwrap_or(shared.inner.config.agent.max_steps);
     let compact_max_failures = shared.inner.config.agent.compact_max_failures;
 
     loop {
@@ -541,6 +646,7 @@ async fn run_turn_inner(
                 cost_usd,
                 None,
                 final_text,
+                tainted,
             );
         }
         if let Some(err) = shared.persist_failure() {
@@ -554,6 +660,7 @@ async fn run_turn_inner(
                 cost_usd,
                 Some(msg),
                 final_text,
+                tainted,
             );
         }
 
@@ -572,9 +679,9 @@ async fn run_turn_inner(
             );
         }
 
-        if step_no >= max_steps {
+        if max_steps > 0 && step_no >= max_steps && !force_no_tools_once {
             let msg = format!(
-                "Reached the maximum of {max_steps} steps for this turn. The task may be incomplete; send a follow-up to continue or raise `agent.max_steps`."
+                "Paused at the configured step limit ({max_steps} steps). Send a follow-up to continue, or set `agent.max_steps = 0` for unlimited."
             );
             emit_error_item(&shared, &turn_id, ItemStatus::Failed, &msg).await;
             return build_report(
@@ -585,6 +692,7 @@ async fn run_turn_inner(
                 cost_usd,
                 Some(msg),
                 final_text,
+                tainted,
             );
         }
 
@@ -613,6 +721,7 @@ async fn run_turn_inner(
                         cost_usd,
                         Some(msg),
                         final_text,
+                        tainted,
                     );
                 }
                 let info = match shared
@@ -632,6 +741,7 @@ async fn run_turn_inner(
                             cost_usd,
                             Some(msg),
                             final_text,
+                            tainted,
                         );
                     }
                 };
@@ -742,7 +852,11 @@ async fn run_turn_inner(
                 } else {
                     estimate
                 };
-                let threshold = shared.inner.config.agent.compact_threshold;
+                let threshold = effective_compact_threshold(
+                    shared.inner.config.agent.compact_threshold,
+                    shared.inner.config.agent.compact_threshold_explicit,
+                    window,
+                );
                 let over = (used as f64) > (window as f64 * threshold);
                 if over
                     && shared.inner.config.agent.auto_compact
@@ -786,6 +900,7 @@ async fn run_turn_inner(
                         cost_usd,
                         Some(msg),
                         final_text,
+                        tainted,
                     );
                 }
                 break PreparedStep {
@@ -798,6 +913,28 @@ async fn run_turn_inner(
             }
         };
 
+        // On a multi-step subagent's final allowed step (or once its soft
+        // wall-clock wrap-up budget is reached), disable tools and force a
+        // complete synthesis of all evidence gathered so far rather than
+        // discarding exploration results or stalling the parent turn.
+        let subagent_time_wrap = control.depth > 0
+            && step_no > 0
+            && timing.started.elapsed() >= Duration::from_secs(SUBAGENT_SOFT_WRAP_UP_SECS);
+        let final_subagent_wrap_up = control.depth > 0
+            && max_steps > 1
+            && (step_no + 1 == max_steps || subagent_time_wrap)
+            && pending_continuation.is_none()
+            && pending_nudge.is_none();
+        let mut step_messages = prepared.messages.clone();
+        let mut step_tools = prepared.tools.clone();
+        if std::mem::take(&mut force_no_tools_once) {
+            step_tools.clear();
+        }
+        if final_subagent_wrap_up {
+            step_messages.push(Message::user(SUBAGENT_FINAL_WRAP_UP_PROMPT.to_string()));
+            step_tools.clear();
+        }
+
         let base_max_output = max_output_for(&shared, &prepared.info);
         let max_output_tokens = if output_boost_active && !output_boost_rejected {
             let boost = shared.inner.config.agent.max_output_tokens_boost;
@@ -809,8 +946,8 @@ async fn run_turn_inner(
         let request = ModelRequest {
             model: prepared.meta.model.clone(),
             system: prepared.system.clone(),
-            messages: prepared.messages.clone(),
-            tools: prepared.tools.clone(),
+            messages: step_messages,
+            tools: step_tools,
             max_output_tokens,
             effort: prepared.meta.effort.clone(),
         };
@@ -877,6 +1014,7 @@ async fn run_turn_inner(
                     cost_usd,
                     None,
                     final_text,
+                    tainted,
                 );
             }
             InferStatus::ContextOverflow => {
@@ -971,6 +1109,7 @@ async fn run_turn_inner(
                     cost_usd,
                     Some(msg),
                     final_text,
+                    tainted,
                 );
             }
             InferStatus::Error(e) => {
@@ -1006,6 +1145,7 @@ async fn run_turn_inner(
                     cost_usd,
                     Some(msg),
                     final_text,
+                    tainted,
                 );
             }
             InferStatus::Ok => {
@@ -1082,6 +1222,7 @@ async fn run_turn_inner(
                     cost_usd,
                     Some(msg),
                     final_text,
+                    tainted,
                 );
             }
             shared.emit(
@@ -1107,6 +1248,7 @@ async fn run_turn_inner(
                 cost_usd,
                 Some(msg),
                 final_text,
+                tainted,
             );
         }
         let budget = shared.inner.config.agent.max_turn_tokens;
@@ -1121,6 +1263,7 @@ async fn run_turn_inner(
                 cost_usd,
                 Some(msg),
                 final_text,
+                tainted,
             );
         }
 
@@ -1172,6 +1315,7 @@ async fn run_turn_inner(
                     cost_usd,
                     Some(stop_msg),
                     final_text,
+                    tainted,
                 );
             }
             step_no += 1;
@@ -1187,6 +1331,7 @@ async fn run_turn_inner(
                     cost_usd,
                     Some(msg),
                     final_text,
+                    tainted,
                 );
             }
             if batch.cancelled || control.cancel.is_cancelled() {
@@ -1198,6 +1343,7 @@ async fn run_turn_inner(
                     cost_usd,
                     None,
                     final_text,
+                    tainted,
                 );
             }
             continue;
@@ -1248,6 +1394,27 @@ async fn run_turn_inner(
                 continue;
             }
         }
+        // A subagent finishing with no tool calls and no visible text (for
+        // example a reasoning-only wrap-up response) gets one tool-free
+        // recovery step so it can synthesize its gathered evidence instead of
+        // returning an empty report to the parent.
+        if control.depth > 0
+            && final_text
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or("")
+                .is_empty()
+            && empty_subagent_retries < 1
+        {
+            empty_subagent_retries += 1;
+            pending_nudge = Some(
+                "Your previous response produced no visible report text. Tools are now disabled; write your complete final report with concrete evidence and file:line citations now."
+                    .into(),
+            );
+            force_no_tools_once = true;
+            step_no += 1;
+            continue;
+        }
         return build_report(
             &shared,
             &timing,
@@ -1256,6 +1423,7 @@ async fn run_turn_inner(
             cost_usd,
             None,
             final_text,
+            tainted,
         );
     }
 }
@@ -1334,6 +1502,7 @@ async fn infer_step(
 ) -> InferenceOutcome {
     let turn_id = control.turn_id.clone();
     let mut attempt = 0u32;
+    let mut idle_retries = 0u32;
     loop {
         attempt += 1;
         if control.cancel.is_cancelled() {
@@ -1352,6 +1521,18 @@ async fn infer_step(
                         usage: Usage::default(),
                         stop_reason: None,
                     };
+                }
+                if e.is_stream_idle() {
+                    // Cap pre-header idle stall retries at 1 to avoid repeated
+                    // billing when a slow reasoning model exceeds stream_idle_timeout_sec.
+                    if idle_retries >= MAX_IDLE_RETRIES {
+                        return InferenceOutcome::error(
+                            e.to_string(),
+                            Usage::default(),
+                            String::new(),
+                        );
+                    }
+                    idle_retries += 1;
                 }
                 if e.is_retryable() && attempt < MAX_INFER_ATTEMPTS {
                     shared.emit(
@@ -1399,6 +1580,7 @@ async fn infer_step(
                         if t.is_empty() {
                             continue;
                         }
+                        timing.note_first_token();
                         if thinking_item.is_none() {
                             let item = Item::new(
                                 ItemKind::Reasoning {
@@ -1435,6 +1617,9 @@ async fn infer_step(
                         signature,
                         redacted,
                     } => {
+                        if !completed_text.is_empty() {
+                            timing.note_first_token();
+                        }
                         let flushed_thinking = thinking_redactor.flush();
                         if thinking_item.is_none() {
                             let item = Item::new(
@@ -1522,6 +1707,7 @@ async fn infer_step(
                         visible = true;
                     }
                     StreamEvent::ToolCallStarted { index, id, name } => {
+                        timing.note_first_token();
                         let acc = tool_acc.entry(index).or_default();
                         if !id.is_empty() {
                             acc.id = id;
@@ -1540,6 +1726,7 @@ async fn infer_step(
                         name,
                         arguments,
                     } => {
+                        timing.note_first_token();
                         let acc = tool_acc.entry(index).or_default();
                         acc.id = id;
                         acc.name = name;
@@ -1600,6 +1787,12 @@ async fn infer_step(
                     usage,
                     stop_reason,
                 };
+            }
+            if !visible && e.is_stream_idle() {
+                if idle_retries >= MAX_IDLE_RETRIES {
+                    return InferenceOutcome::error(e.to_string(), usage, text);
+                }
+                idle_retries += 1;
             }
             if !visible && e.is_retryable() && attempt < MAX_INFER_ATTEMPTS {
                 shared.emit(
@@ -1723,6 +1916,41 @@ struct RuntimeToolHost {
 
 #[async_trait]
 impl ToolHost for RuntimeToolHost {
+    fn user_named_skill(&self, name: &str) -> bool {
+        let needle = name.trim().to_ascii_lowercase();
+        if needle.is_empty() {
+            return false;
+        }
+        let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'-';
+        let st = self.shared.state.lock().unwrap();
+        st.entries.iter().any(|entry| {
+            let SessionEntryKind::Item {
+                item:
+                    Item {
+                        kind: ItemKind::UserMessage { text, .. },
+                        ..
+                    },
+            } = &entry.kind
+            else {
+                return false;
+            };
+            let hay = text.to_ascii_lowercase();
+            let bytes = hay.as_bytes();
+            let mut offset = 0;
+            while let Some(pos) = hay[offset..].find(&needle) {
+                let start = offset + pos;
+                let end = start + needle.len();
+                let before_ok = start == 0 || !is_ident(bytes[start - 1]);
+                let after_ok = end == bytes.len() || !is_ident(bytes[end]);
+                if before_ok && after_ok {
+                    return true;
+                }
+                offset = end;
+            }
+            false
+        })
+    }
+
     async fn set_todos(&self, todos: Vec<TodoItem>) -> Result<(), String> {
         self.shared
             .update_meta(|m| m.todos = todos.clone())
@@ -1740,7 +1968,7 @@ impl ToolHost for RuntimeToolHost {
         req: SubagentRequest,
         progress: ProgressFn,
         cancel: CancellationToken,
-    ) -> Result<String, String> {
+    ) -> Result<SubagentOutcome, String> {
         run_subagent(
             self.shared.clone(),
             self.control.clone(),
@@ -1998,6 +2226,7 @@ fn synthetic_failure(name: &str, _status: ItemStatus, message: String) -> ToolOu
             images: Vec::new(),
         },
         mutations: Vec::new(),
+        tainted: false,
     }
 }
 
@@ -2178,9 +2407,12 @@ fn tool_produces_untrusted_data(name: &str, effect: ToolEffect) -> bool {
 
 fn apply_untrusted_framing(name: &str, effect: ToolEffect, outcome: &mut ToolOutcome) -> bool {
     // Frame and taint BOTH success and error responses from untrusted external
-    // tools: remote MCP servers and HTTP endpoints control error bodies/images too.
-    if tool_produces_untrusted_data(name, effect) {
+    // tools, as well as nested results (e.g. subagents) that dynamically report
+    // taint: remote MCP servers, HTTP endpoints, and tainted subagents can carry
+    // untrusted data into the parent context.
+    if tool_produces_untrusted_data(name, effect) || outcome.tainted {
         outcome.output.content = crate::redact::frame_untrusted_data(name, &outcome.output.content);
+        outcome.tainted = true;
         return true;
     }
     false
@@ -2274,17 +2506,22 @@ async fn execute_tool_batch(
         );
         shared.item_started(&item);
         let sig = call_signature(&call.name, &call.arguments);
-        let (hidden_deferred, registered_tool) = {
+        let (hidden_deferred, read_only_blocked, registered_tool) = {
             let tools = shared.inner.tools.read().unwrap();
             let hidden =
                 tools.is_deferred(&call.name) && !shared.discovered_tools().contains(&call.name);
-            let tool = if hidden { None } else { tools.get(&call.name) };
-            (hidden, tool)
+            let ro_blocked = control.read_only && !tools.is_read_only_tool(&call.name);
+            let tool = if hidden || ro_blocked {
+                None
+            } else {
+                tools.get(&call.name)
+            };
+            (hidden, ro_blocked, tool)
         };
         let ask_blocked = call.name == "ask_user" && ask_user_gated(shared, control);
         let net_blocked = !shared.sandbox.policy().network
             && matches!(call.name.as_str(), "web_fetch" | "web_search" | "browser");
-        let tool = if hidden_deferred || ask_blocked || net_blocked {
+        let tool = if hidden_deferred || read_only_blocked || ask_blocked || net_blocked {
             None
         } else {
             registered_tool
@@ -2305,6 +2542,11 @@ async fn execute_tool_batch(
                     "Tool `{}` is deferred and not loaded yet. Call `mcp_search_tools` to load its schema first.",
                     plan.call.name
                 )
+            } else if read_only_blocked {
+                format!(
+                    "Tool `{}` is unavailable in a read-only subagent.",
+                    plan.call.name
+                )
             } else if ask_blocked {
                 "Tool `ask_user` is unavailable because no interactive user question channel is active. Proceed with a reasonable assumption and state it.".into()
             } else if net_blocked {
@@ -2318,7 +2560,7 @@ async fn execute_tool_batch(
                     plan.call.name
                 )
             };
-            let st = if net_blocked {
+            let st = if net_blocked || read_only_blocked {
                 ItemStatus::Denied
             } else {
                 ItemStatus::Failed
@@ -2491,7 +2733,7 @@ async fn execute_tool_batch(
                 (res, started.elapsed().as_millis() as u64)
             }
         });
-        let results = futures::future::join_all(futs).await;
+        let results = futures_util::future::join_all(futs).await;
         let cancelled_now = control.cancel.is_cancelled();
         let mut had_useful_result = false;
         let mut staged: Vec<(CallPlan, ItemStatus, ToolOutcome, u64)> = Vec::new();
@@ -2761,11 +3003,14 @@ async fn execute_tool_batch(
                         batch_cancelled = true;
                         let _ = compute_last_web_hint(web_failures, had_useful_result, true);
                         let name = plan.call.name.clone();
-                        let msg = if control.cancel.is_cancelled() {
-                            "Tool call cancelled by user.".to_string()
-                        } else {
-                            "Approval was cancelled.".to_string()
-                        };
+                        let cause = control.timeout_cause().unwrap_or_else(|| {
+                            if control.cancel.is_cancelled() {
+                                "cancelled".to_string()
+                            } else {
+                                "interrupted".to_string()
+                            }
+                        });
+                        let msg = format!("Approval not completed: {cause}");
                         let out = synthetic_failure(&name, ItemStatus::Cancelled, msg);
                         finalize_tool_item(shared, plan.item, ItemStatus::Cancelled, out, 0).await;
                         continue;
@@ -3011,13 +3256,29 @@ async fn execute_tool_batch(
 // Subagents
 // ---------------------------------------------------------------------------
 
+fn clamp_permission_mode(child: PermissionMode, parent: PermissionMode) -> PermissionMode {
+    let rank = |m: PermissionMode| -> u8 {
+        match m {
+            PermissionMode::Plan => 0,
+            PermissionMode::AcceptEdits => 1,
+            PermissionMode::Default => 2,
+            PermissionMode::Yolo => 3,
+        }
+    };
+    if rank(child) <= rank(parent) {
+        child
+    } else {
+        parent
+    }
+}
+
 pub async fn run_subagent(
     parent: Arc<SharedSession>,
     parent_control: TurnControl,
     req: SubagentRequest,
     progress: ProgressFn,
     cancel: CancellationToken,
-) -> Result<String, String> {
+) -> Result<SubagentOutcome, String> {
     let max_depth = parent.inner.config.agent.max_depth;
     if req.depth + 1 > max_depth {
         return Err(format!(
@@ -3028,12 +3289,23 @@ pub async fn run_subagent(
     if child_cancel.is_cancelled() {
         return Err("subagent was cancelled".into());
     }
+    let _subagent_permit = tokio::select! {
+        biased;
+        _ = child_cancel.cancelled() => return Err("subagent was cancelled".into()),
+        permit = parent.subagent_sem.clone().acquire_owned() => {
+            permit.map_err(|_| "subagent concurrency gate closed".to_string())?
+        }
+    };
     let parent_meta = parent.state.lock().unwrap().meta.clone();
-    let mode = if req.read_only || matches!(parent_meta.mode, PermissionMode::Plan) {
+    let child_read_only = parent_control.read_only
+        || req.read_only
+        || matches!(parent_meta.mode, PermissionMode::Plan);
+    let requested_mode = if child_read_only {
         PermissionMode::Plan
     } else {
         parent_meta.mode
     };
+    let mode = clamp_permission_mode(requested_mode, parent_meta.mode);
     let now = now_ms();
     let meta = SessionMeta {
         id: SessionId::new(),
@@ -3108,6 +3380,7 @@ pub async fn run_subagent(
         git_branch: parent.git_branch.clone(),
         file_state_cache: Arc::new(parent.file_state_cache.snapshot_clone()),
         bg_shells: Arc::new(crate::tools::shell::BackgroundShellManager::new()),
+        subagent_sem: parent.subagent_sem.clone(),
         auto_deny_approvals: true,
         mode_gate: tokio::sync::Mutex::new(()),
         policy_version: std::sync::atomic::AtomicU64::new(0),
@@ -3122,12 +3395,27 @@ pub async fn run_subagent(
         child_cancel.clone(),
         req.depth + 1,
     );
+    control.read_only = child_read_only;
+    let parent_max = parent.inner.config.agent.max_steps;
+    control.max_steps_override = Some(if parent_max == 0 {
+        DEFAULT_SUBAGENT_MAX_STEPS
+    } else {
+        parent_max.min(DEFAULT_SUBAGENT_MAX_STEPS)
+    });
     control.external_progress = Some(progress);
-    control.system_note = Some(format!(
-        "You are a subagent (depth {}) working on a delegated task. You cannot ask the user questions. Work independently within your permissions, use tools as needed, and finish with a concise factual report of what you found or changed. Mode: {}.",
-        req.depth + 1,
-        mode.as_str()
-    ));
+    control.system_note = Some(if child_read_only {
+        format!(
+            "You are a subagent (depth {}, read-only) working on a delegated task. You cannot ask the user questions. Mutating and exec tools (shell, shell_output, write, edit, task) are disabled; use only the read-only tools provided in your schema. Stay strictly inside your assigned scope without re-reading unrelated shared files, and finish with a concise factual report with exact file:line citations. Mode: {}.",
+            req.depth + 1,
+            mode.as_str()
+        )
+    } else {
+        format!(
+            "You are a subagent (depth {}) working on a delegated task. You cannot ask the user questions. Work independently within your permissions, use tools as needed, and finish with a concise factual report of what you found or changed. Mode: {}.",
+            req.depth + 1,
+            mode.as_str()
+        )
+    });
 
     // Box the recursive future so the async call graph has a finite size.
     let report = Box::pin(run_turn(child.clone(), control, req.prompt, Vec::new())).await;
@@ -3146,14 +3434,17 @@ pub async fn run_subagent(
         .run(
             "subagent_stop",
             &parent.session_id(),
-            json!({"subagent_session_id": meta.id.as_str(), "description": req.description, "status": format!("{:?}", report.status)}),
+            json!({"subagent_session_id": meta.id.as_str(), "description": req.description, "status": format!("{:?}", report.status), "tainted": report.tainted}),
         )
         .await;
     match report.status {
-        TurnStatus::Completed => Ok(report
-            .final_text
-            .filter(|t| !t.trim().is_empty())
-            .unwrap_or_else(|| "(subagent finished without a text report)".into())),
+        TurnStatus::Completed => match report.final_text.filter(|t| !t.trim().is_empty()) {
+            Some(text) => Ok(SubagentOutcome {
+                text,
+                tainted: report.tainted,
+            }),
+            None => Err("subagent returned an empty report".into()),
+        },
         other => Err(format!(
             "subagent ended with status {}: {}",
             format!("{other:?}").to_lowercase(),

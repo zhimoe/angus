@@ -1,6 +1,6 @@
 //! A dedicated input path keeps credentials out of App, history and actions.
 use crate::{TuiHost, theme::Theme};
-use futures::StreamExt;
+use futures_util::StreamExt;
 use ratatui::crossterm::event::{Event, EventStream, KeyCode, KeyEventKind, KeyModifiers};
 use ratatui::{
     DefaultTerminal,

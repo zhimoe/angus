@@ -301,7 +301,10 @@ impl ModelProvider for MockProvider {
             });
             let _ = send(&tx, StreamEvent::Finished { stop_reason: stop }).await;
         });
-        Ok(Box::pin(tokio_stream::wrappers::ReceiverStream::new(rx)))
+        Ok(Box::pin(futures_util::stream::unfold(
+            rx,
+            |mut rx| async move { rx.recv().await.map(|item| (item, rx)) },
+        )))
     }
 }
 
@@ -406,7 +409,7 @@ fn demo_turn(request: &ModelRequest) -> ScriptedTurn {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use futures::StreamExt;
+    use futures_util::StreamExt;
 
     #[tokio::test]
     async fn script_streams_text_then_finishes() {

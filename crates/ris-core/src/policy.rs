@@ -160,6 +160,8 @@ impl PolicyEngine {
                 ".gnupg",
                 ".kube",
                 ".netrc",
+                ".gitconfig",
+                ".config/git",
                 ".ris",
                 ".config/ris",
                 ".config/gh",
@@ -974,7 +976,21 @@ pub fn call_signature(tool: &str, args: &Value) -> String {
 ///   commands scope to program (+ git/cargo subcommand).
 /// - External/MCP tools: scoped to server + tool name.
 pub fn session_grant_key(tool: &str, args: &Value, desc: &PermissionDescriptor) -> String {
-    if matches!(tool, "browser" | "write_stdin") || (tool == "shell" && args["pty"] == true) {
+    if tool == "browser" {
+        if let Some(origin) = browser_origin(args) {
+            return format!("browser:origin:{origin}");
+        }
+        if let Some(action) = args
+            .get("action")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|a| !a.is_empty() && *a != "open")
+        {
+            return format!("browser:action:{action}");
+        }
+        return call_signature(tool, args);
+    }
+    if tool == "write_stdin" || (tool == "shell" && args["pty"] == true) {
         return call_signature(tool, args);
     }
     match desc.effect {
@@ -1012,6 +1028,31 @@ pub fn session_grant_key(tool: &str, args: &Value, desc: &PermissionDescriptor) 
         ToolEffect::External => {
             format!("ext:{tool}")
         }
+    }
+}
+
+/// Extract the canonical HTTP(S) origin when `browser` arguments specify a
+/// public target URL (e.g. `action="open"`).
+pub fn browser_origin(args: &Value) -> Option<String> {
+    let raw = args.get("url").and_then(|v| v.as_str())?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let parsed = url::Url::parse(raw).ok()?;
+    let scheme = parsed.scheme();
+    if !matches!(scheme, "http" | "https") {
+        return None;
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return None;
+    }
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    if crate::tools::web::is_private_host(&host) {
+        return None;
+    }
+    match parsed.port() {
+        Some(port) => Some(format!("{scheme}://{host}:{port}")),
+        None => Some(format!("{scheme}://{host}")),
     }
 }
 
@@ -1622,5 +1663,59 @@ mod tests {
         );
         assert!(matches!(d_git.decision, Decision::Deny), "{d_git:?}");
         assert_eq!(d_git.provenance.stage, "protected_path");
+    }
+
+    #[test]
+    fn protects_user_gitconfig_and_scopes_browser_grants_by_origin() {
+        let ws = tempfile::tempdir().unwrap();
+        let p = PolicyEngine::new(PermissionMode::Yolo, &[], &[], ws.path());
+        for cmd in [
+            "echo '[core]' >> ~/.gitconfig",
+            "rm -f ~/.config/git/ignore",
+        ] {
+            let d = p.evaluate("shell", &desc(ToolEffect::Exec, cmd), false);
+            assert!(
+                matches!(d.decision, Decision::Deny),
+                "expected deny for {cmd}: {d:?}"
+            );
+        }
+        // Read-only query stays allowed.
+        let d_ro = p.evaluate("shell", &desc(ToolEffect::Exec, "cat ~/.gitconfig"), false);
+        assert!(matches!(d_ro.decision, Decision::Allow), "{d_ro:?}");
+
+        // Browser origin-scoped session grants.
+        let b_desc = desc(ToolEffect::External, "browser open");
+        let open_a = session_grant_key(
+            "browser",
+            &serde_json::json!({"action": "open", "url": "https://example.com/a"}),
+            &b_desc,
+        );
+        let open_b = session_grant_key(
+            "browser",
+            &serde_json::json!({"action": "open", "url": "https://example.com/b"}),
+            &b_desc,
+        );
+        let open_other = session_grant_key(
+            "browser",
+            &serde_json::json!({"action": "open", "url": "https://other.example.com/a"}),
+            &b_desc,
+        );
+        assert_eq!(open_a, "browser:origin:https://example.com");
+        assert_eq!(open_a, open_b);
+        assert_ne!(open_a, open_other);
+
+        // Non-open browser action scopes by action.
+        let click_1 = session_grant_key(
+            "browser",
+            &serde_json::json!({"action": "click", "selector": "@e1"}),
+            &b_desc,
+        );
+        let click_2 = session_grant_key(
+            "browser",
+            &serde_json::json!({"action": "click", "selector": "@e2"}),
+            &b_desc,
+        );
+        assert_eq!(click_1, "browser:action:click");
+        assert_eq!(click_1, click_2);
     }
 }

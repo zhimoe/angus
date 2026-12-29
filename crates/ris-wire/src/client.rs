@@ -2,7 +2,7 @@
 //! `ris run --remote`, SDKs and tests.
 
 use crate::*;
-use futures::{Stream, StreamExt};
+use futures_util::{Stream, StreamExt};
 use reqwest::{Method, Response};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -591,7 +591,7 @@ impl RisClient {
             session_id,
             false,
         );
-        let stream = futures::stream::unfold(
+        let stream = futures_util::stream::unfold(
             state,
             |(mut bytes, mut decoder, mut queue, sid, mut done)| async move {
                 loop {

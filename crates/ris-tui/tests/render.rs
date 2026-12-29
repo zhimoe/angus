@@ -430,6 +430,8 @@ fn approval_and_question_modals_render_and_emit_choices() {
             Some("default"),
             Some("shell execution requires approval in this mode"),
         ),
+        created_at: None,
+        expires_at: None,
     };
     app.handle_event(AgentEvent {
         seq: 1,
@@ -476,6 +478,8 @@ fn approval_and_question_modals_render_and_emit_choices() {
         question: "Which database should I use?".into(),
         options: vec!["Postgres".into(), "SQLite".into()],
         allow_free_text: true,
+        created_at: None,
+        expires_at: None,
     };
     app.handle_event(AgentEvent {
         seq: 3,
@@ -518,6 +522,8 @@ fn approval_and_question_modals_render_and_emit_choices() {
         summary: "Write x".into(),
         preview: None,
         provenance: PermissionProvenance::new("mode_default", None, None),
+        created_at: None,
+        expires_at: None,
     };
     app2.handle_event(AgentEvent {
         seq: 4,
@@ -902,6 +908,7 @@ fn streaming_items_and_running_states_render_without_panics() {
         model_rounds: 0,
         tool_calls: 0,
         cache_hit_tokens: 0,
+        tainted: false,
     })));
     assert!(!app.running);
     let text = render(&mut app, &mut terminal, &mut cache);
@@ -1891,9 +1898,13 @@ fn goal_effort_bang_escape_and_at_mention_completion() {
         status: GoalStatus::Running,
         cycle: 2,
         max_cycles: 6,
+        max_cost_usd: None,
         total_steps: 4,
         total_tool_calls: 7,
         total_cost_usd: 0.01,
+        base_commit: None,
+        changed_files: vec![],
+        last_external_action: None,
         milestones: vec![],
         dead_ends: vec![],
         last_verify_ok: false,
@@ -2129,6 +2140,8 @@ fn info_modal_defers_behind_approval_sanitizes_ansi_and_accept_edits_label_is_di
         arguments: json!({"command": "git push --force"}),
         preview: None,
         provenance: PermissionProvenance::new("destructive_command", None, None),
+        created_at: None,
+        expires_at: None,
     };
     app.handle_event(AgentEvent {
         seq: 1,

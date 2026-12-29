@@ -389,11 +389,13 @@ impl AuditLog {
                 cancelled,
             } => {
                 let status = if *cancelled {
-                    "cancelled".to_string()
+                    "prompt_interrupted".to_string()
                 } else {
-                    choice
-                        .map(|c| format!("{c:?}").to_lowercase())
-                        .unwrap_or_else(|| "resolved".into())
+                    match choice {
+                        Some(ApprovalChoice::Deny) => "prompt_deny".to_string(),
+                        Some(c) => format!("{c:?}").to_lowercase(),
+                        None => "resolved".into(),
+                    }
                 };
                 self.write(
                     sid,
