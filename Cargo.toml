@@ -12,7 +12,7 @@ members = [
 version = "0.7.0"
 edition = "2024"
 license = "MIT"
-description = "Terminal coding agent"
+description = "Coding agent written in Rust"
 
 [profile.release]
 strip = "debuginfo"

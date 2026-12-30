@@ -345,6 +345,7 @@ pub struct App {
     /// Deferred info modal queued when an Approval or Question modal is open.
     pub deferred_info_modal: Option<InfoModal>,
     pub running: bool,
+    pub last_turn_status: Option<TurnStatus>,
     pub turn_started_at: Option<Instant>,
     pub activity: String,
     pub verbose_tools: bool,
@@ -417,6 +418,7 @@ impl App {
             pending_questions: VecDeque::new(),
             deferred_info_modal: None,
             running: false,
+            last_turn_status: None,
             turn_started_at: None,
             activity: String::new(),
             verbose_tools: false,
@@ -2495,11 +2497,13 @@ impl App {
         match ev.payload {
             EventPayload::TurnStarted { .. } => {
                 self.running = true;
+                self.last_turn_status = None;
                 self.turn_started_at = Some(Instant::now());
                 self.activity = "Thinking".into();
             }
             EventPayload::TurnCompleted(info) => {
                 self.running = false;
+                self.last_turn_status = Some(info.status);
                 self.turn_started_at = None;
                 self.activity.clear();
                 self.pending_submit_text = None;

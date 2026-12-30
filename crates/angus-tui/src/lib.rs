@@ -7,6 +7,7 @@ pub mod editor;
 pub mod host;
 pub mod images;
 pub mod markdown;
+pub mod program_status;
 pub mod render;
 pub mod text;
 pub mod theme;
@@ -510,6 +511,8 @@ async fn run_loop(
     }
     let mut tick = tokio::time::interval(Duration::from_millis(33));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut prog_status = program_status::ProgramStatusReporter::new();
+    prog_status.sync_app(app);
     app.dirty = true;
     app.immediate = true;
 
@@ -566,6 +569,7 @@ async fn run_loop(
             }
         }
         if let Some(id) = app.connect_request.take() {
+            prog_status.report(program_status::ProgramStatus::WaitAuth);
             match connect::run(terminal, &mut term_events, host.clone(), id).await {
                 Ok(provider) => match host.list_models().await {
                     Ok(resp) => {
@@ -580,6 +584,7 @@ async fn run_loop(
                 },
                 Err(e) => app.toast(NoticeLevel::Error, e),
             }
+            prog_status.sync_app(app);
             app.dirty = true;
             immediate = true;
         }
@@ -606,6 +611,7 @@ async fn run_loop(
         if app.should_quit {
             break;
         }
+        prog_status.sync_app(app);
         let draw_now = immediate || app.immediate || (ticked && (app.dirty || app.is_animating()));
         if draw_now {
             draw_frame(terminal, app, cache)?;

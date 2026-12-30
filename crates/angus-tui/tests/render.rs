@@ -1051,9 +1051,16 @@ fn welcome_and_topic_help_adapt_to_available_space() {
             assert!(screen.contains(APP_TAGLINE), "{screen}");
         }
         assert_eq!(screen.matches("Shortcuts").count(), 1, "{screen}");
-        assert!(screen.contains("/help"), "{screen}");
+        if !(36..58).contains(&width) {
+            assert!(screen.contains("/help"), "{screen}");
+        }
+        if width >= 36 {
+            assert!(screen.contains("/resume"), "{screen}");
+        }
         if width >= 79 {
-            assert!(screen.contains("/help · /connect · /model · /sessions"));
+            assert!(screen.contains("Workspace"), "{screen}");
+            assert!(screen.contains("Runtime"), "{screen}");
+            assert!(screen.contains("/resume · /model · /help"), "{screen}");
             assert!(screen.contains(&"─".repeat(width as usize - 2)));
         }
         app.run_command("help", "model");

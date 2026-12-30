@@ -1988,14 +1988,24 @@ fn shortcut_line(width: usize, parts: &[&str]) -> String {
 
 fn welcome_lines(app: &App, width: usize, height: usize) -> Vec<Line<'static>> {
     let meta = &app.session.meta;
-    let model = format!("{}/{}", meta.provider, meta.model);
+    let mut model = format!("{}/{}", meta.provider, meta.model);
+    if let Some(effort) = meta.effort.as_deref()
+        && !effort.is_empty()
+        && effort != "off"
+    {
+        model.push(':');
+        model.push_str(effort);
+    }
+    let provider_ready = app.providers.iter().any(|p| p.id == meta.provider);
+
     let mut title = vec![
         Span::styled(format!("  {APP_MARK} {APP_NAME}"), Theme::accent_bold()),
         Span::styled(format!(" · v{APP_VERSION}"), Theme::muted()),
     ];
-    let tagline = format!("    {APP_TAGLINE}");
-    if spans_width(&title) + text_width(&tagline) <= width {
-        title.push(Span::styled(tagline, Theme::bold()));
+    let tagline = format!("  —  {APP_TAGLINE}");
+    let tagline_inline = spans_width(&title) + text_width(&tagline) <= width;
+    if tagline_inline {
+        title.push(Span::styled(tagline, Theme::muted()));
     }
     let mut lines = Vec::new();
     let rule = Line::from(Span::styled(
@@ -2006,6 +2016,12 @@ fn welcome_lines(app: &App, width: usize, height: usize) -> Vec<Line<'static>> {
         lines.push(rule.clone());
     }
     lines.push(Line::from(title));
+    if !tagline_inline && height >= 9 && width >= 16 {
+        lines.push(Line::from(Span::styled(
+            format!("    {}", one_line(APP_TAGLINE, width.saturating_sub(4))),
+            Theme::muted(),
+        )));
+    }
     if height >= 10 {
         lines.push(Line::default());
     }
@@ -2018,25 +2034,56 @@ fn welcome_lines(app: &App, width: usize, height: usize) -> Vec<Line<'static>> {
         ])
     };
     if height >= 4 {
-        lines.push(row("Workspace", &display_cwd(&meta.cwd), Theme::bold()));
+        let label = format!("  {:<10} ", "Workspace");
+        let room = width.saturating_sub(text_width(&label));
+        let branch = app
+            .session
+            .git_branch
+            .as_deref()
+            .filter(|b| !b.is_empty())
+            .map(|b| format!(" ({b})"));
+        let cwd = display_cwd(&meta.cwd);
+        let mut spans = vec![Span::styled(label, Theme::muted())];
+        if let Some(branch_suffix) = branch
+            && text_width(&cwd) + text_width(&branch_suffix) <= room
+        {
+            spans.push(Span::styled(cwd, Theme::bold()));
+            spans.push(Span::styled(branch_suffix, Theme::muted()));
+        } else {
+            spans.push(Span::styled(one_line(&cwd, room), Theme::bold()));
+        }
+        lines.push(Line::from(spans));
     }
     if height >= 2 {
-        lines.push(row("Model", &model, Theme::base()));
+        let label = format!("  {:<10} ", "Model");
+        let room = width.saturating_sub(text_width(&label));
+        if provider_ready {
+            let mut spans = vec![
+                Span::styled(label, Theme::muted()),
+                Span::styled(one_line(&model, room.saturating_sub(2)), Theme::base()),
+            ];
+            if text_width(&model) + 2 <= room {
+                spans.push(Span::styled(" ✓", Style::new().fg(Theme::GREEN)));
+            }
+            lines.push(Line::from(spans));
+        } else if app.manages_providers {
+            let warn = format!("{model} (no key — run /connect)");
+            lines.push(Line::from(vec![
+                Span::styled(label, Theme::muted()),
+                Span::styled(one_line(&warn, room), Style::new().fg(Theme::AMBER)),
+            ]));
+        } else {
+            lines.push(row("Model", &model, Theme::base()));
+        }
     }
     if height >= 5 {
-        let mode = Theme::mode_label(meta.mode);
-        let desc = Theme::mode_description(meta.mode);
-        let mut line = row("Mode", mode, Theme::mode_style(meta.mode));
-        if 16 + text_width(mode) + text_width(desc) <= width {
-            line.spans
-                .push(Span::styled(format!(" · {desc}"), Theme::muted()));
-        }
-        lines.push(line);
-    }
-    if height >= 6 {
+        let label = format!("  {:<10} ", "Runtime");
+        let room = width.saturating_sub(text_width(&label));
+        let mode = format!("mode:{}", Theme::mode_label(meta.mode));
         let count = app.providers.len();
-        let resources = shortcut_line(
-            width.saturating_sub(13),
+        let detail_room = room.saturating_sub(text_width(&mode) + 3);
+        let details = shortcut_line(
+            detail_room,
             &[
                 &format!("{count} provider{}", if count == 1 { "" } else { "s" }),
                 &format!(
@@ -2050,27 +2097,52 @@ fn welcome_lines(app: &App, width: usize, height: usize) -> Vec<Line<'static>> {
                 ),
             ],
         );
-        if !resources.is_empty() {
-            lines.push(row("Resources", &resources, Theme::muted()));
+        let mut spans = vec![
+            Span::styled(label, Theme::muted()),
+            Span::styled(one_line(&mode, room), Theme::mode_style(meta.mode)),
+        ];
+        if !details.is_empty() && text_width(&mode) + 3 + text_width(&details) <= room {
+            spans.push(Span::styled(format!(" · {details}"), Theme::muted()));
         }
+        lines.push(Line::from(spans));
     }
     if height >= 3 {
-        let shortcuts = shortcut_line(
-            width.saturating_sub(13),
-            &[
-                "/help",
-                if app.manages_providers {
-                    "/connect"
-                } else {
-                    "/status"
-                },
-                "/model",
-                "/sessions",
-                "Ctrl+P palette",
-                "Shift+Tab mode",
-            ],
-        );
-        lines.push(row("Shortcuts", &shortcuts, Theme::accent()));
+        let shortcuts = if !app.manages_providers {
+            shortcut_line(
+                width.saturating_sub(13),
+                &[
+                    "/resume",
+                    "/model",
+                    "/status",
+                    "/help",
+                    "Shift+Tab mode",
+                    "Ctrl+P palette",
+                ],
+            )
+        } else if provider_ready {
+            shortcut_line(
+                width.saturating_sub(13),
+                &[
+                    "/resume",
+                    "/model",
+                    "/help",
+                    "Shift+Tab mode",
+                    "Ctrl+P palette",
+                    "Ctrl+V image",
+                ],
+            )
+        } else {
+            shortcut_line(
+                width.saturating_sub(13),
+                &["/connect", "/resume", "/model", "/help", "Ctrl+P palette"],
+            )
+        };
+        let shortcuts = if shortcuts.is_empty() {
+            "/help".to_string()
+        } else {
+            shortcuts
+        };
+        lines.push(row("Shortcuts", &shortcuts, Theme::muted()));
     }
     if height >= 8 {
         lines.push(rule);
