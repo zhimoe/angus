@@ -27,6 +27,102 @@ dependencies = [
 ]
 
 [[package]]
+name = "angus-cli"
+version = "0.8.0"
+dependencies = [
+ "angus-core",
+ "angus-server",
+ "angus-tui",
+ "angus-wire",
+ "async-trait",
+ "base64",
+ "chrono",
+ "clap",
+ "futures-util",
+ "libc",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "terminal_size",
+ "tokio",
+ "tokio-util",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "angus-core"
+version = "0.8.0"
+dependencies = [
+ "angus-wire",
+ "async-trait",
+ "axum",
+ "chrono",
+ "futures-util",
+ "globset",
+ "ignore",
+ "libc",
+ "regex",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2",
+ "similar",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-util",
+ "toml_edit",
+ "tracing",
+ "url",
+ "uuid",
+]
+
+[[package]]
+name = "angus-server"
+version = "0.8.0"
+dependencies = [
+ "angus-core",
+ "angus-wire",
+ "async-trait",
+ "axum",
+ "futures-util",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tower-http",
+]
+
+[[package]]
+name = "angus-tui"
+version = "0.8.0"
+dependencies = [
+ "angus-wire",
+ "async-trait",
+ "crossterm",
+ "futures-util",
+ "ratatui",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "unicode-width",
+]
+
+[[package]]
+name = "angus-wire"
+version = "0.8.0"
+dependencies = [
+ "base64",
+ "futures-util",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "uuid",
+]
+
+[[package]]
 name = "anstream"
 version = "1.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1702,102 +1798,6 @@ dependencies = [
  "libc",
  "untrusted",
  "windows-sys 0.52.0",
-]
-
-[[package]]
-name = "angus-cli"
-version = "0.7.0"
-dependencies = [
- "async-trait",
- "base64",
- "chrono",
- "clap",
- "futures-util",
- "libc",
- "angus-core",
- "angus-server",
- "angus-tui",
- "angus-wire",
- "serde",
- "serde_json",
- "tempfile",
- "terminal_size",
- "tokio",
- "tokio-util",
- "tracing-subscriber",
-]
-
-[[package]]
-name = "angus-core"
-version = "0.7.0"
-dependencies = [
- "async-trait",
- "axum",
- "chrono",
- "futures-util",
- "globset",
- "ignore",
- "libc",
- "regex",
- "reqwest",
- "angus-wire",
- "serde",
- "serde_json",
- "sha2",
- "similar",
- "tempfile",
- "thiserror",
- "tokio",
- "tokio-util",
- "toml_edit",
- "tracing",
- "url",
- "uuid",
-]
-
-[[package]]
-name = "angus-server"
-version = "0.7.0"
-dependencies = [
- "async-trait",
- "axum",
- "futures-util",
- "reqwest",
- "angus-core",
- "angus-wire",
- "serde",
- "serde_json",
- "tempfile",
- "tokio",
- "tower-http",
-]
-
-[[package]]
-name = "angus-tui"
-version = "0.7.0"
-dependencies = [
- "async-trait",
- "crossterm",
- "futures-util",
- "ratatui",
- "angus-wire",
- "serde_json",
- "tempfile",
- "tokio",
- "unicode-width",
-]
-
-[[package]]
-name = "angus-wire"
-version = "0.7.0"
-dependencies = [
- "base64",
- "futures-util",
- "reqwest",
- "serde",
- "serde_json",
- "thiserror",
- "uuid",
 ]
 
 [[package]]
