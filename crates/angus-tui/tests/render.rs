@@ -2180,8 +2180,13 @@ fn info_modal_defers_behind_approval_sanitizes_ansi_and_accept_edits_label_is_di
 }
 
 #[test]
-fn image_paste_inserts_chip_atomic_backspace_and_avoids_slash_misparse() {
+fn image_paste_uses_attachment_bar_empty_backspace_and_handles_multibyte_text() {
     let (mut app, mut terminal, mut cache) = harness(snapshot_with(vec![], vec![], false), 100, 30);
+
+    // Multibyte CJK / emoji / multiline pastes fast-reject cleanly and insert verbatim.
+    app.handle_paste("你好世界 😀");
+    assert_eq!(app.input.text, "你好世界 😀");
+    assert!(app.draft_images.is_empty());
 
     let dir = tempfile::tempdir().unwrap();
     let img_path = dir.path().join("rex-clipboard-demo.png");
@@ -2193,7 +2198,8 @@ fn image_paste_inserts_chip_atomic_backspace_and_avoids_slash_misparse() {
     app.input.set_text("看看这张图");
     app.handle_paste(&img_path.to_string_lossy());
     assert_eq!(app.draft_images.len(), 1);
-    assert_eq!(app.input.text, "看看这张图 [Image #1] ");
+    // Input stays pure user text; image lives in the Attachment Bar.
+    assert_eq!(app.input.text, "看看这张图");
     assert!(
         !app.input.text.contains("rex-clipboard-demo.png"),
         "raw path leaked into input: {}",
@@ -2203,13 +2209,19 @@ fn image_paste_inserts_chip_atomic_backspace_and_avoids_slash_misparse() {
     let screen = render(&mut app, &mut terminal, &mut cache);
     assert!(screen.contains("[Image #1]"), "{screen}");
     assert!(screen.contains("1 image attached"), "{screen}");
+    assert!(screen.contains("rex-clipboard-demo.png"), "{screen}");
 
-    // Single Backspace atomically deletes the [Image #1] chip and removes the attachment.
+    // Backspace with non-empty input edits text and keeps the attachment intact.
+    app.handle_key(key(KeyCode::Backspace, KeyModifiers::NONE));
+    assert_eq!(app.draft_images.len(), 1);
+
+    // Backspace on empty input pops the last attached image.
+    app.input.clear();
     app.handle_key(key(KeyCode::Backspace, KeyModifiers::NONE));
     assert!(app.draft_images.is_empty());
-    assert_eq!(app.input.text, "看看这张图 ");
 
-    // Re-paste and submit: images are attached to SubmitRequest.
+    // Re-paste with prompt text and submit: images are attached to SubmitRequest.
+    app.input.set_text("分析一下");
     app.handle_paste(&img_path.to_string_lossy());
     assert_eq!(app.draft_images.len(), 1);
     app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
@@ -2223,7 +2235,7 @@ fn image_paste_inserts_chip_atomic_backspace_and_avoids_slash_misparse() {
         .expect("expected Submit action");
     assert_eq!(submitted.images.len(), 1);
     assert_eq!(submitted.images[0].media_type, "image/png");
-    assert!(submitted.text.contains("[Image #1]"));
+    assert_eq!(submitted.text, "分析一下");
     assert!(app.draft_images.is_empty());
 
     // An absolute non-existent path starting with `/` must not trigger Unknown command.

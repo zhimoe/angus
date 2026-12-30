@@ -31,6 +31,7 @@ use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 
 enum AppMessage {
     Result(ActionResult),
+    ClipboardImage(Result<images::ClipboardImageData, String>),
 }
 
 async fn execute_action(
@@ -398,6 +399,25 @@ pub async fn run(
     #[cfg(windows)]
     let _win_console = WindowsConsoleGuard::enter_utf8();
 
+    let session_id_for_panic = app.session.meta.id.as_str().to_string();
+    let prev_panic_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let _ = execute!(std::io::stdout(), DisableBracketedPaste);
+        ratatui::restore();
+        eprintln!("\nAngus TUI encountered an unexpected error: {info}");
+        eprintln!("Resume your session with: angus --resume {session_id_for_panic}");
+    }));
+    type PanicHook = Box<dyn Fn(&std::panic::PanicHookInfo<'_>) + Send + Sync + 'static>;
+    struct PanicHookGuard(Option<PanicHook>);
+    impl Drop for PanicHookGuard {
+        fn drop(&mut self) {
+            if let Some(prev) = self.0.take() {
+                std::panic::set_hook(prev);
+            }
+        }
+    }
+    let _panic_guard = PanicHookGuard(Some(prev_panic_hook));
+
     let mut terminal = ratatui::init();
     let _ = execute!(std::io::stdout(), EnableBracketedPaste);
     let enhanced_keys = execute!(
@@ -511,6 +531,7 @@ async fn run_loop(
     }
     let mut tick = tokio::time::interval(Duration::from_millis(33));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut clipboard_reading = false;
     let mut prog_status = program_status::ProgramStatusReporter::new();
     prog_status.sync_app(app);
     app.dirty = true;
@@ -561,6 +582,11 @@ async fn run_loop(
             Some(msg) = msg_rx.recv() => {
                 match msg {
                     AppMessage::Result(result) => app.handle_result(result),
+                    AppMessage::ClipboardImage(res) => {
+                        clipboard_reading = false;
+                        app.apply_clipboard_image(res);
+                        immediate = true;
+                    }
                 }
             }
             _ = tick.tick() => {
@@ -595,6 +621,11 @@ async fn run_loop(
         while let Ok(msg) = msg_rx.try_recv() {
             match msg {
                 AppMessage::Result(result) => app.handle_result(result),
+                AppMessage::ClipboardImage(res) => {
+                    clipboard_reading = false;
+                    app.apply_clipboard_image(res);
+                    immediate = true;
+                }
             }
         }
         for action in app.take_actions() {
@@ -605,8 +636,16 @@ async fn run_loop(
         }
         if app.clipboard_image_request {
             app.clipboard_image_request = false;
-            app.apply_clipboard_image(images::read_clipboard_image());
-            immediate = true;
+            if !clipboard_reading {
+                clipboard_reading = true;
+                let tx = msg_tx.clone();
+                tokio::spawn(async move {
+                    let res = tokio::task::spawn_blocking(images::read_clipboard_image)
+                        .await
+                        .unwrap_or_else(|e| Err(format!("clipboard worker failed: {e}")));
+                    let _ = tx.send(AppMessage::ClipboardImage(res));
+                });
+            }
         }
         if app.should_quit {
             break;

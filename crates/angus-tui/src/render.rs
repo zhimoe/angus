@@ -3174,25 +3174,25 @@ fn render_draft_images(frame: &mut Frame, app: &App, rect: Rect) {
     let width = rect.width as usize;
     let (tag, detail) = if n == 1 {
         let d = &app.draft_images[0];
-        let chip = crate::images::format_image_chip(d.id);
+        let chip = crate::images::format_image_chip(1);
         let kib = (d.bytes / 1024).max(1);
         (
             chip,
-            format!("1 image attached · {} ({kib} KiB) · /paste clear", d.name),
+            format!(
+                "1 image attached · {} ({kib} KiB) · Backspace or /paste clear",
+                d.name
+            ),
         )
     } else {
-        let mut chips: Vec<String> = app
-            .draft_images
-            .iter()
-            .take(3)
-            .map(|d| crate::images::format_image_chip(d.id))
+        let mut chips: Vec<String> = (1..=n.min(3))
+            .map(crate::images::format_image_chip)
             .collect();
         if n > 3 {
             chips.push(format!("+{}", n - 3));
         }
         (
             chips.join(" "),
-            format!("{n} images attached · /paste clear"),
+            format!("{n} images attached · Backspace or /paste clear"),
         )
     };
     let room = width.saturating_sub(tag.len() + 3);

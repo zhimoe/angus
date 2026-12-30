@@ -1,14 +1,15 @@
-//! Unified image paste, local image path interception, clipboard reading,
-//! inline `[Image #N]` chips, and slash-command path disambiguation.
+//! Unified image paste, fast-reject local image path interception, multi-format
+//! clipboard reading, Attachment Bar formatting, and slash-command path
+//! disambiguation.
 
 use angus_wire::InputImage;
 use std::path::{Path, PathBuf};
 
 pub const MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
+pub const MAX_IMAGE_PASTE_INSPECT_BYTES: usize = 4096;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DraftImage {
-    pub id: usize,
     pub name: String,
     pub bytes: usize,
     pub image: InputImage,
@@ -49,6 +50,18 @@ pub fn is_slash_command_input(line: &str) -> bool {
     !cmd.contains('/') && !cmd.contains('\\')
 }
 
+/// O(n) fast-reject filter so ordinary text, multiline code, Chinese prose,
+/// emoji, or large log pastes skip all path parsing and filesystem `stat` calls.
+pub fn might_contain_image_path(text: &str) -> bool {
+    if text.is_empty() || text.len() > MAX_IMAGE_PASTE_INSPECT_BYTES || text.contains('\n') {
+        return false;
+    }
+    let lower = text.to_ascii_lowercase();
+    [".png", ".jpg", ".jpeg", ".gif", ".webp"]
+        .iter()
+        .any(|ext| lower.contains(ext))
+}
+
 /// Parse an `[Image #N]` token starting at `s[0..]` and return `(token_byte_len, id)`.
 pub fn parse_chip_prefix(s: &str) -> Option<(usize, usize)> {
     let after = s.strip_prefix("[Image #")?;
@@ -64,53 +77,7 @@ pub fn parse_chip_prefix(s: &str) -> Option<(usize, usize)> {
     Some(("[Image #".len() + close + 1, id))
 }
 
-/// If an `[Image #N]` chip (optionally followed by one trailing space) ends at
-/// `cursor`, return `(start_byte, id)`.
-pub fn chip_ending_at(text: &str, cursor: usize) -> Option<(usize, usize)> {
-    let before = text.get(..cursor)?;
-    let trimmed = before.strip_suffix(' ').unwrap_or(before);
-    let close = trimmed.len().checked_sub(1)?;
-    if trimmed.as_bytes()[close] != b']' {
-        return None;
-    }
-    let open = trimmed[..close].rfind("[Image #")?;
-    let (tok_len, id) = parse_chip_prefix(&trimmed[open..])?;
-    if open + tok_len == trimmed.len() {
-        Some((open, id))
-    } else {
-        None
-    }
-}
-
-/// If an `[Image #N]` chip starts at `cursor`, return `(end_byte, id)` including
-/// an optional single trailing space.
-pub fn chip_starting_at(text: &str, cursor: usize) -> Option<(usize, usize)> {
-    let after = text.get(cursor..)?;
-    let (tok_len, id) = parse_chip_prefix(after)?;
-    let mut end = cursor + tok_len;
-    if text.as_bytes().get(end) == Some(&b' ') {
-        end += 1;
-    }
-    Some((end, id))
-}
-
-/// Return all `[Image #N]` IDs present in `text`.
-pub fn find_image_chip_ids(text: &str) -> Vec<usize> {
-    let mut ids = Vec::new();
-    let mut i = 0;
-    while i < text.len() {
-        if let Some((len, id)) = parse_chip_prefix(&text[i..]) {
-            ids.push(id);
-            i += len;
-        } else {
-            let step = text[i..].chars().next().map_or(1, char::len_utf8);
-            i += step;
-        }
-    }
-    ids
-}
-
-/// Return all byte ranges `(start, end)` of `[Image #N]` chips in `text`.
+/// Return all byte ranges `(start, end)` of `[Image #N]` badges present in `text`.
 pub fn image_chip_ranges(text: &str) -> Vec<(usize, usize)> {
     let mut out = Vec::new();
     let mut i = 0;
@@ -126,60 +93,35 @@ pub fn image_chip_ranges(text: &str) -> Vec<(usize, usize)> {
     out
 }
 
-/// Strip all `[Image #N]` tokens from `text`.
-pub fn strip_image_chips(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut i = 0;
-    while i < text.len() {
-        if let Some((len, _)) = parse_chip_prefix(&text[i..]) {
-            i += len;
-            if text.as_bytes().get(i) == Some(&b' ') {
-                i += 1;
-            }
-        } else if let Some(ch) = text[i..].chars().next() {
-            out.push(ch);
-            i += ch.len_utf8();
-        } else {
-            break;
-        }
-    }
-    out.trim().to_string()
-}
-
 #[derive(Debug)]
 pub struct ExtractedPaste {
-    pub rewritten: String,
+    pub remaining: String,
     pub attached: Vec<ClipboardImageData>,
     pub warnings: Vec<String>,
 }
 
 /// Inspect pasted text for local image paths (including Rex `Cmd+V` temporary
 /// screenshots, Finder drag-and-drop, quoted/escaped paths, and `file://` URIs).
-/// Returns `None` when the paste contains no local image paths.
-pub fn extract_pasted_images(
-    text: &str,
-    existing_input_ends_with_space_or_empty: bool,
-    mut alloc_chip: impl FnMut(&ClipboardImageData) -> String,
-) -> Option<ExtractedPaste> {
+/// Returns `None` when the paste contains no local image paths so callers insert
+/// the original text verbatim.
+pub fn extract_pasted_images(text: &str) -> Option<ExtractedPaste> {
+    if !might_contain_image_path(text) {
+        return None;
+    }
+
     let trimmed = text.trim();
     if let Some(candidate) = normalize_local_image_candidate(trimmed) {
         match read_local_image_file(&candidate) {
             Ok(img) => {
-                let chip = alloc_chip(&img);
-                let prefix = if existing_input_ends_with_space_or_empty {
-                    ""
-                } else {
-                    " "
-                };
                 return Some(ExtractedPaste {
-                    rewritten: format!("{prefix}{chip} "),
+                    remaining: String::new(),
                     attached: vec![img],
                     warnings: Vec::new(),
                 });
             }
             Err(ImageReadError::Rejected(msg)) => {
                 return Some(ExtractedPaste {
-                    rewritten: String::new(),
+                    remaining: String::new(),
                     attached: Vec::new(),
                     warnings: vec![msg],
                 });
@@ -189,30 +131,30 @@ pub fn extract_pasted_images(
     }
 
     let tokens = tokenize_paste_segments(text);
-    let mut out = String::new();
+    let mut remaining = String::new();
     let mut attached = Vec::new();
     let mut warnings = Vec::new();
 
     for (raw, is_ws) in tokens {
         if is_ws {
-            out.push_str(raw);
+            if !remaining.is_empty() {
+                remaining.push_str(raw);
+            }
             continue;
         }
         let Some(candidate) = normalize_local_image_candidate(raw) else {
-            out.push_str(raw);
+            remaining.push_str(raw);
             continue;
         };
         match read_local_image_file(&candidate) {
             Ok(img) => {
-                let chip = alloc_chip(&img);
                 attached.push(img);
-                out.push_str(&chip);
             }
             Err(ImageReadError::Rejected(msg)) => {
                 warnings.push(msg);
             }
             Err(ImageReadError::NotFound) => {
-                out.push_str(raw);
+                remaining.push_str(raw);
             }
         }
     }
@@ -220,11 +162,8 @@ pub fn extract_pasted_images(
     if attached.is_empty() && warnings.is_empty() {
         return None;
     }
-    if !attached.is_empty() && !out.ends_with(' ') && !out.ends_with('\n') {
-        out.push(' ');
-    }
     Some(ExtractedPaste {
-        rewritten: out,
+        remaining: remaining.trim().to_string(),
         attached,
         warnings,
     })
@@ -436,7 +375,7 @@ fn validate_image_magic(mime: &str, data: &[u8]) -> bool {
     }
 }
 
-/// Read a PNG image from the OS clipboard.
+/// Read an image from the OS clipboard and normalize it to PNG bytes.
 pub fn read_clipboard_image() -> Result<ClipboardImageData, String> {
     let bytes = read_clipboard_png_bytes()?;
     if bytes.is_empty() || bytes.len() > MAX_IMAGE_BYTES {
@@ -446,7 +385,7 @@ pub fn read_clipboard_image() -> Result<ClipboardImageData, String> {
         ));
     }
     if !validate_image_magic("image/png", &bytes) {
-        return Err("clipboard does not contain a PNG image".into());
+        return Err("clipboard does not contain a valid PNG image".into());
     }
     Ok(ClipboardImageData {
         name: "clipboard.png".into(),
@@ -454,6 +393,23 @@ pub fn read_clipboard_image() -> Result<ClipboardImageData, String> {
         image: InputImage::from_bytes("image/png", &bytes),
     })
 }
+
+#[cfg(target_os = "macos")]
+const MACOS_PASTEBOARD_JXA: &str = r#"function run(argv) {
+  ObjC.import("AppKit");
+  var outPath = argv[0];
+  var pb = $.NSPasteboard.generalPasteboard;
+  var img = $.NSImage.alloc.initWithPasteboard(pb);
+  if (img.isNil()) { return "no_image"; }
+  var tiff = img.TIFFRepresentation;
+  if (tiff.isNil()) { return "no_image"; }
+  var rep = $.NSBitmapImageRep.imageRepWithData(tiff);
+  if (rep.isNil()) { return "no_image"; }
+  var pngType = typeof $.NSBitmapImageFileTypePNG !== "undefined" ? $.NSBitmapImageFileTypePNG : 4;
+  var png = rep.representationUsingTypeProperties(pngType, $({}));
+  if (png.isNil()) { return "no_image"; }
+  return png.writeToFileAtomically(outPath, true) ? "ok" : "write_failed";
+}"#;
 
 #[cfg(target_os = "macos")]
 fn read_clipboard_png_bytes() -> Result<Vec<u8>, String> {
@@ -471,25 +427,17 @@ fn read_clipboard_png_bytes() -> Result<Vec<u8>, String> {
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos())
     ));
-    let tmp_str = tmp.to_string_lossy().replace('"', "\\\"");
-    let script = format!(
-        "set pngData to the clipboard as «class PNGf»\n\
-         set outFile to open for access POSIX file \"{tmp_str}\" with write permission\n\
-         set eof outFile to 0\n\
-         write pngData to outFile\n\
-         close access outFile"
-    );
     let out = Command::new("osascript")
-        .arg("-e")
-        .arg(script)
+        .args(["-l", "JavaScript", "-e", MACOS_PASTEBOARD_JXA])
+        .arg(&tmp)
         .output()
         .map_err(|e| format!("failed to read macOS clipboard: {e}"))?;
     let data = std::fs::read(&tmp);
     let _ = std::fs::remove_file(&tmp);
-    if !out.status.success() {
-        return Err("no PNG image found on macOS clipboard".into());
+    if !out.status.success() || String::from_utf8_lossy(&out.stdout).trim() != "ok" {
+        return Err("no image found on macOS clipboard".into());
     }
-    data.map_err(|_| "no PNG image found on macOS clipboard".into())
+    data.map_err(|_| "no image found on macOS clipboard".into())
 }
 
 #[cfg(target_os = "linux")]
@@ -515,7 +463,13 @@ fn read_clipboard_png_bytes() -> Result<Vec<u8>, String> {
 #[cfg(target_os = "windows")]
 fn read_clipboard_png_bytes() -> Result<Vec<u8>, String> {
     use std::process::Command;
-    let tmp = std::env::temp_dir().join(format!("angus-clipboard-{}.png", std::process::id()));
+    let tmp = std::env::temp_dir().join(format!(
+        "angus-clipboard-{}-{}.png",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    ));
     let escaped = tmp.to_string_lossy().replace('\'', "''");
     let script = format!(
         "Add-Type -AssemblyName System.Windows.Forms; \
@@ -524,15 +478,15 @@ fn read_clipboard_png_bytes() -> Result<Vec<u8>, String> {
          $img.Save('{escaped}', [System.Drawing.Imaging.ImageFormat]::Png)"
     );
     let out = Command::new("powershell")
-        .args(["-NoProfile", "-Command", &script])
+        .args(["-NoProfile", "-STA", "-Command", &script])
         .output()
         .map_err(|e| format!("failed to read Windows clipboard: {e}"))?;
     let data = std::fs::read(&tmp);
     let _ = std::fs::remove_file(&tmp);
     if !out.status.success() {
-        return Err("no PNG image found on Windows clipboard".into());
+        return Err("no image found on Windows clipboard".into());
     }
-    data.map_err(|_| "no PNG image found on Windows clipboard".into())
+    data.map_err(|_| "no image found on Windows clipboard".into())
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
@@ -544,57 +498,58 @@ fn read_clipboard_png_bytes() -> Result<Vec<u8>, String> {
 mod tests {
     use super::*;
 
-    const PNG_HEADER: &[u8] = &[
-        0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n', 0, 0, 0, 13, b'I', b'H', b'D', b'R',
-    ];
-
     #[test]
     fn slash_command_disambiguation_rejects_paths() {
+        assert!(is_slash_command_input("/help"));
+        assert!(is_slash_command_input("/paste clear"));
         assert!(!is_slash_command_input(
             "/var/folders/42/tmp/rex-clipboard-abc.png"
         ));
-        assert!(!is_slash_command_input("/Users/test/a.png"));
         assert!(!is_slash_command_input("/"));
+        assert!(!is_slash_command_input("/."));
+        assert!(!is_slash_command_input("/.."));
         assert!(!is_slash_command_input("/help\nsecond line"));
-        assert!(is_slash_command_input("/help"));
-        assert!(is_slash_command_input("/paste clear"));
     }
 
     #[test]
-    fn chip_detection_and_strip() {
-        assert_eq!(chip_ending_at("hello [Image #1] ", 17), Some((6, 1)));
-        assert_eq!(chip_ending_at("hello [Image #2]", 16), Some((6, 2)));
-        assert_eq!(chip_starting_at("hello [Image #1] hi", 6), Some((17, 1)));
-        assert_eq!(
-            find_image_chip_ids("compare [Image #1] and [Image #3]"),
-            vec![1, 3]
-        );
-        assert_eq!(
-            strip_image_chips("look at [Image #1] please"),
-            "look at please"
-        );
+    fn image_badge_ranges_found_cleanly() {
+        assert_eq!(format_image_badges(2), "[Image #1] [Image #2]");
+        let text = "compare [Image #1] and [Image #3]";
+        assert_eq!(image_chip_ranges(text), vec![(8, 18), (23, 33)]);
     }
 
     #[test]
-    fn extract_pasted_local_png() {
+    fn extract_pasted_local_png_and_file_uri_with_cjk() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("rex-clipboard-test.png");
-        std::fs::write(&path, PNG_HEADER).unwrap();
-        let mut next = 0usize;
-        let extracted = extract_pasted_images(&path.to_string_lossy(), false, |_| {
-            next += 1;
-            format_image_chip(next)
-        })
-        .expect("should extract local png");
+        let png: &[u8] = &[
+            0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n', 0, 0, 0, 13, b'I', b'H', b'D', b'R',
+        ];
+        std::fs::write(&path, png).unwrap();
+        let extracted = extract_pasted_images(&path.to_string_lossy()).expect("expected image");
+        assert!(extracted.remaining.is_empty());
         assert_eq!(extracted.attached.len(), 1);
-        assert_eq!(extracted.rewritten, " [Image #1] ");
+        assert_eq!(extracted.attached[0].name, "rex-clipboard-test.png");
         assert_eq!(extracted.attached[0].image.media_type, "image/png");
+
+        // Mixed text + path preserves only non-image text cleanly.
+        let mixed = format!("请分析 {}", path.display());
+        let extracted = extract_pasted_images(&mixed).expect("expected mixed paste");
+        assert_eq!(extracted.remaining, "请分析");
+        assert_eq!(extracted.attached.len(), 1);
+
+        // file:// URI with percent-encoded Chinese filename.
+        let cjk_path = dir.path().join("截图.png");
+        std::fs::write(&cjk_path, png).unwrap();
+        let encoded = format!("file://{}/%E6%88%AA%E5%9B%BE.png", dir.path().display());
+        let extracted = extract_pasted_images(&encoded).expect("expected file:// CJK image");
+        assert_eq!(extracted.attached.len(), 1);
+        assert_eq!(extracted.attached[0].name, "截图.png");
     }
 
     #[test]
-    fn multibyte_utf8_paste_does_not_panic() {
-        // Multi-byte UTF-8 where byte index 7 falls inside a CJK character or emoji,
-        // plus backslash before CJK inside and outside quotes.
+    fn multibyte_utf8_and_multiline_fast_reject_never_panic() {
+        let long_text = format!("{}.png", "a".repeat(MAX_IMAGE_PASTE_INSPECT_BYTES + 16));
         for sample in [
             "你好世界",
             "测试一下粘贴中文",
@@ -602,8 +557,14 @@ mod tests {
             r"路径\中文\测试",
             r#""带引号\中文测试""#,
             "先来一段中文 然后再贴一段英文 hello world",
+            "第一行\n/tmp/not-scanned.png",
+            long_text.as_str(),
         ] {
-            assert!(extract_pasted_images(sample, true, |_| "[Image #1]".into()).is_none());
+            assert!(
+                !might_contain_image_path(sample),
+                "expected fast-reject for {sample:?}"
+            );
+            assert!(extract_pasted_images(sample).is_none());
         }
     }
 }

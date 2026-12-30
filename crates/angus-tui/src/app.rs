@@ -8,8 +8,8 @@ use crate::command::{
 };
 use crate::host::{ActionResult, TuiAction};
 use crate::images::{
-    ClipboardImageData, DraftImage, chip_ending_at, chip_starting_at, extract_pasted_images,
-    find_image_chip_ids, format_image_chip, is_slash_command_input, strip_image_chips,
+    ClipboardImageData, DraftImage, extract_pasted_images, format_image_chip,
+    is_slash_command_input,
 };
 use crate::text::{format_tokens, slice_columns, text_width};
 use crate::theme::Theme;
@@ -379,7 +379,6 @@ pub struct App {
     /// the system clipboard without coupling the reducer to system I/O.
     pub clipboard: Option<String>,
     pub draft_images: Vec<DraftImage>,
-    next_image_id: usize,
     /// Set by Ctrl+V / Alt+V / `/paste` / macOS empty paste; fulfilled by the event loop.
     pub clipboard_image_request: bool,
     pub server_time_offset_ms: i64,
@@ -449,7 +448,6 @@ impl App {
             selection: None,
             clipboard: None,
             draft_images: Vec::new(),
-            next_image_id: 0,
             clipboard_image_request: false,
             server_time_offset_ms: 0,
             history_path: options.history_path,
@@ -858,15 +856,13 @@ impl App {
         match key.code {
             KeyCode::Backspace if alt => self.input.delete_word_back(),
             KeyCode::Backspace => {
-                if !self.try_delete_image_chip_back() {
+                if self.input.is_empty() && !self.draft_images.is_empty() {
+                    self.draft_images.pop();
+                } else {
                     self.input.backspace();
                 }
             }
-            KeyCode::Delete => {
-                if !self.try_delete_image_chip_forward() {
-                    self.input.delete();
-                }
-            }
+            KeyCode::Delete => self.input.delete(),
             KeyCode::Left if ctrl || alt => self.input.move_word_left(),
             KeyCode::Right if ctrl || alt => self.input.move_word_right(),
             KeyCode::Left => {
@@ -1606,8 +1602,6 @@ impl App {
             "paste" => match args.trim().to_ascii_lowercase().as_str() {
                 "clear" | "off" => {
                     self.clear_draft_images();
-                    let cleaned = strip_image_chips(&self.input.text);
-                    self.input.set_text(cleaned);
                     self.toast(NoticeLevel::Info, "Cleared attached images");
                 }
                 _ => {
@@ -2147,42 +2141,47 @@ impl App {
             }
             return;
         }
-        let ends_space_or_empty = self.input.text[..self.input.cursor].is_empty()
-            || self.input.text[..self.input.cursor].ends_with([' ', '\n']);
-        let mut new_drafts: Vec<DraftImage> = Vec::new();
-        let mut next_id = self.next_image_id;
-        if let Some(extracted) = extract_pasted_images(&clean, ends_space_or_empty, |img| {
-            next_id += 1;
-            let id = next_id;
-            new_drafts.push(DraftImage {
-                id,
-                name: img.name.clone(),
-                bytes: img.bytes,
-                image: img.image.clone(),
-            });
-            format_image_chip(id)
-        }) {
-            self.next_image_id = next_id;
-            self.draft_images.extend(new_drafts);
-            if !extracted.rewritten.is_empty() {
-                self.input.insert(&extracted.rewritten);
+        let extracted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            extract_pasted_images(&clean)
+        }))
+        .ok()
+        .flatten();
+        if let Some(extracted) = extracted {
+            let added = extracted.attached.len();
+            for img in extracted.attached {
+                self.draft_images.push(DraftImage {
+                    name: img.name,
+                    bytes: img.bytes,
+                    image: img.image,
+                });
             }
-            if !extracted.attached.is_empty() {
-                if extracted.attached.len() == 1 {
-                    let chip = format_image_chip(self.draft_images.last().map_or(1, |d| d.id));
+            if !extracted.remaining.is_empty() {
+                let needs_space = !self.input.text[..self.input.cursor].is_empty()
+                    && !self.input.text[..self.input.cursor].ends_with([' ', '\n']);
+                if needs_space {
+                    self.input.insert(" ");
+                }
+                self.input.insert(&extracted.remaining);
+            }
+            if added > 0 {
+                if added == 1 {
+                    let id = self.draft_images.len();
+                    let chip = format_image_chip(id);
+                    let name = self
+                        .draft_images
+                        .last()
+                        .map_or("image", |d| d.name.as_str());
                     self.toast(
                         NoticeLevel::Info,
                         format!(
-                            "Attached {chip} ({}) · /paste clear removes it",
-                            extracted.attached[0].name
+                            "Attached {chip} ({name}) · Backspace on empty input or /paste clear"
                         ),
                     );
                 } else {
                     self.toast(
                         NoticeLevel::Info,
                         format!(
-                            "Attached {} images · /paste clear removes them",
-                            extracted.attached.len()
+                            "Attached {added} images · Backspace on empty input or /paste clear"
                         ),
                     );
                 }
@@ -2211,34 +2210,23 @@ impl App {
 
     pub fn clear_draft_images(&mut self) {
         self.draft_images.clear();
-        self.next_image_id = 0;
     }
 
     pub fn apply_clipboard_image(&mut self, result: Result<ClipboardImageData, String>) {
         match result {
             Ok(img) => {
-                self.next_image_id += 1;
-                let id = self.next_image_id;
-                let chip = format_image_chip(id);
                 let kib = (img.bytes / 1024).max(1);
-                let before = &self.input.text[..self.input.cursor];
-                let prefix = if before.is_empty() || before.ends_with([' ', '\n']) {
-                    ""
-                } else {
-                    " "
-                };
                 self.draft_images.push(DraftImage {
-                    id,
                     name: img.name,
                     bytes: img.bytes,
                     image: img.image,
                 });
-                self.input.insert(&format!("{prefix}{chip} "));
-                self.slash_selected = 0;
-                self.clamp_slash();
+                let chip = format_image_chip(self.draft_images.len());
                 self.toast(
                     NoticeLevel::Info,
-                    format!("Attached image {chip} ({kib} KiB) · /paste clear removes it"),
+                    format!(
+                        "Attached image {chip} ({kib} KiB) · Backspace on empty input or /paste clear"
+                    ),
                 );
             }
             Err(err) => {
@@ -2249,53 +2237,9 @@ impl App {
         self.immediate = true;
     }
 
-    fn try_delete_image_chip_back(&mut self) -> bool {
-        if self.draft_images.is_empty() {
-            return false;
-        }
-        let Some((start, id)) = chip_ending_at(&self.input.text, self.input.cursor) else {
-            return false;
-        };
-        self.input.text.drain(start..self.input.cursor);
-        self.input.cursor = start;
-        self.input.history_pos = None;
-        self.input.slash_dismissed = false;
-        self.draft_images.retain(|img| img.id != id);
-        if self.draft_images.is_empty() {
-            self.next_image_id = 0;
-        }
-        true
-    }
-
-    fn try_delete_image_chip_forward(&mut self) -> bool {
-        if self.draft_images.is_empty() {
-            return false;
-        }
-        let Some((end, id)) = chip_starting_at(&self.input.text, self.input.cursor) else {
-            return false;
-        };
-        self.input.text.drain(self.input.cursor..end);
-        self.input.slash_dismissed = false;
-        self.draft_images.retain(|img| img.id != id);
-        if self.draft_images.is_empty() {
-            self.next_image_id = 0;
-        }
-        true
-    }
-
-    fn take_submitted_images(&mut self, text: &str) -> Vec<InputImage> {
-        if self.draft_images.is_empty() {
-            return Vec::new();
-        }
-        let present = find_image_chip_ids(text);
-        let taken = std::mem::take(&mut self.draft_images);
-        self.next_image_id = 0;
-        if text.trim().is_empty() || present.is_empty() {
-            return taken.into_iter().map(|d| d.image).collect();
-        }
-        taken
+    fn take_submitted_images(&mut self, _text: &str) -> Vec<InputImage> {
+        std::mem::take(&mut self.draft_images)
             .into_iter()
-            .filter(|d| present.contains(&d.id))
             .map(|d| d.image)
             .collect()
     }
