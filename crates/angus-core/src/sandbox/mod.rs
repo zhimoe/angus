@@ -93,7 +93,10 @@ pub fn create_sandbox(policy: SandboxPolicy) -> Arc<dyn Sandbox> {
 
 /// Sensitive credential directories and files under the user's home/config directories
 /// that sandboxed shell commands must not read.
-#[cfg(feature = "local-sandbox")]
+#[cfg(all(
+    any(target_os = "macos", target_os = "linux"),
+    feature = "local-sandbox"
+))]
 pub(crate) fn sensitive_credential_targets() -> (Vec<PathBuf>, Vec<PathBuf>) {
     let mut dirs = Vec::new();
     let mut files = Vec::new();
@@ -691,10 +694,6 @@ pub mod linux {
             &self.policy
         }
 
-        fn scratch_dir(&self) -> Option<PathBuf> {
-            self.ensure_scratch_dir()
-        }
-
         async fn execute(
             &self,
             request: ExecRequest,
@@ -777,10 +776,6 @@ pub mod windows_basic {
 
         fn policy(&self) -> &SandboxPolicy {
             &self.policy
-        }
-
-        fn scratch_dir(&self) -> Option<PathBuf> {
-            self.ensure_scratch_dir()
         }
 
         async fn execute(
