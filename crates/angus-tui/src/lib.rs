@@ -249,6 +249,7 @@ async fn execute_action(
             Err(e) => ActionResult::Unit(Some("Create session failed".into()), Err(e)),
         },
         TuiAction::ListSessions => ActionResult::Sessions(host.list_sessions().await),
+        TuiAction::ListAllSessions => ActionResult::AllSessions(host.list_all_sessions().await),
         TuiAction::SearchSessions { query } => ActionResult::SearchSessions {
             results: host.search_sessions(&query).await,
             query,

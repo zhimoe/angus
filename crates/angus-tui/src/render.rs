@@ -3954,6 +3954,11 @@ fn render_sessions(frame: &mut Frame, app: &App, p: &PickerState<SessionSummary>
         }
         select_row(spans, sel, w)
     });
+    let scope_hint = if app.sessions_all_workspaces {
+        "Ctrl+A current workspace"
+    } else {
+        "Ctrl+A all workspaces"
+    };
     if let Some(s) = p.current() {
         lines.push(picker_footer("", w));
         lines.push(picker_footer(
@@ -3962,13 +3967,16 @@ fn render_sessions(frame: &mut Frame, app: &App, p: &PickerState<SessionSummary>
         ));
         let clean_preview = sanitize_text(&s.preview);
         let footer = if clean_preview.is_empty() {
-            "Enter open · Esc close".to_string()
+            format!("{scope_hint} · Enter open · Esc close")
         } else {
-            format!("preview: {clean_preview} · Enter open")
+            format!("preview: {clean_preview} · {scope_hint} · Enter open")
         };
         lines.push(picker_footer(&footer, w));
     } else {
-        lines.push(picker_footer("Enter open · Esc close", w));
+        lines.push(picker_footer(
+            &format!("{scope_hint} · Enter open · Esc close"),
+            w,
+        ));
     }
     frame.render_widget(
         Paragraph::new(Text::from(lines)).style(Theme::panel()),

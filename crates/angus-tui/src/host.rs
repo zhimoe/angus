@@ -23,6 +23,9 @@ pub trait TuiHost: Send + Sync {
         Err("Remote defaults are managed on the server.".into())
     }
     async fn list_sessions(&self) -> Result<Vec<SessionSummary>, String>;
+    async fn list_all_sessions(&self) -> Result<Vec<SessionSummary>, String> {
+        self.list_sessions().await
+    }
     async fn search_sessions(&self, query: &str) -> Result<Vec<SessionSummary>, String> {
         let q = query.trim().to_ascii_lowercase();
         let all = self.list_sessions().await?;
@@ -210,6 +213,7 @@ pub enum TuiAction {
     },
     CreateSession,
     ListSessions,
+    ListAllSessions,
     SearchSessions {
         query: String,
     },
@@ -235,6 +239,7 @@ pub enum ActionResult {
         switch: bool,
     },
     Sessions(Result<Vec<SessionSummary>, String>),
+    AllSessions(Result<Vec<SessionSummary>, String>),
     SearchSessions {
         query: String,
         results: Result<Vec<SessionSummary>, String>,

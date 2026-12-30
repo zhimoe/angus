@@ -80,6 +80,10 @@ impl TuiHost for LocalHost {
         self.runtime.list_sessions().await.map_err(e)
     }
 
+    async fn list_all_sessions(&self) -> Result<Vec<SessionSummary>, String> {
+        self.runtime.list_all_sessions().await.map_err(e)
+    }
+
     async fn search_sessions(&self, query: &str) -> Result<Vec<SessionSummary>, String> {
         self.runtime.search_sessions(query, 50).await.map_err(e)
     }

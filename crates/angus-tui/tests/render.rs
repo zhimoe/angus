@@ -2238,3 +2238,85 @@ fn image_paste_inserts_chip_atomic_backspace_and_avoids_slash_misparse() {
         "absolute path should submit as prompt"
     );
 }
+
+#[test]
+fn resume_supports_all_flag_ctrl_a_toggle_and_cross_workspace_copy() {
+    let (mut app, mut terminal, mut cache) = harness(snapshot_with(vec![], vec![], false), 100, 30);
+
+    let local_sess = SessionSummary {
+        id: SessionId::parse("sess_local12345678").unwrap(),
+        title: "Local workspace chat".into(),
+        cwd: "/Users/dev/project".into(),
+        parent: None,
+        created_at: 1_700_000_000_000,
+        updated_at: 1_700_000_100_000,
+        provider: "deepseek".into(),
+        model: "deepseek-flash".into(),
+        mode: PermissionMode::Default,
+        item_count: 4,
+        preview: "local preview".into(),
+    };
+    let foreign_sess = SessionSummary {
+        id: SessionId::parse("sess_other12345678").unwrap(),
+        title: "Other folder chat".into(),
+        cwd: "/Users/dev/other-repo".into(),
+        parent: None,
+        created_at: 1_700_000_000_000,
+        updated_at: 1_700_000_200_000,
+        provider: "deepseek".into(),
+        model: "deepseek-flash".into(),
+        mode: PermissionMode::Default,
+        item_count: 12,
+        preview: "foreign preview".into(),
+    };
+
+    app.sessions = vec![local_sess.clone()];
+    app.all_sessions = vec![foreign_sess.clone(), local_sess.clone()];
+
+    // Default /resume opens current workspace scope.
+    app.run_command("resume", "");
+    assert!(!app.sessions_all_workspaces);
+    assert!(
+        app.take_actions()
+            .iter()
+            .any(|a| matches!(a, TuiAction::ListSessions))
+    );
+    let screen = render(&mut app, &mut terminal, &mut cache);
+    assert!(screen.contains("Ctrl+A all workspaces"), "{screen}");
+
+    // Ctrl+A toggles to all workspaces and emits ListAllSessions.
+    app.handle_key(key(KeyCode::Char('a'), KeyModifiers::CONTROL));
+    assert!(app.sessions_all_workspaces);
+    assert!(
+        app.take_actions()
+            .iter()
+            .any(|a| matches!(a, TuiAction::ListAllSessions))
+    );
+    let screen_all = render(&mut app, &mut terminal, &mut cache);
+    assert!(screen_all.contains("all workspaces"), "{screen_all}");
+    assert!(
+        screen_all.contains("Ctrl+A current workspace"),
+        "{screen_all}"
+    );
+    assert!(screen_all.contains("Other folder chat"), "{screen_all}");
+
+    // Pressing Enter on the foreign session copies the cd + angus --resume command.
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    let copied = app
+        .clipboard
+        .as_deref()
+        .expect("expected cross-workspace command copied");
+    assert!(
+        copied.contains("/Users/dev/other-repo") && copied.contains("angus --resume"),
+        "{copied}"
+    );
+
+    // /resume --all opens directly in all-workspaces mode.
+    app.run_command("resume", "--all");
+    assert!(app.sessions_all_workspaces);
+    assert!(
+        app.take_actions()
+            .iter()
+            .any(|a| matches!(a, TuiAction::ListAllSessions))
+    );
+}

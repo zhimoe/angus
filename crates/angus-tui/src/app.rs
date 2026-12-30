@@ -355,6 +355,8 @@ pub struct App {
     pub providers: Vec<ProviderModels>,
     pub models: Vec<ModelChoice>,
     pub sessions: Vec<SessionSummary>,
+    pub all_sessions: Vec<SessionSummary>,
+    pub sessions_all_workspaces: bool,
     pub scroll: ScrollState,
     pub toast: Option<Toast>,
     pub spinner_tick: usize,
@@ -425,6 +427,8 @@ impl App {
             providers,
             models: model_choices,
             sessions: Vec::new(),
+            all_sessions: Vec::new(),
+            sessions_all_workspaces: false,
             scroll: ScrollState::default(),
             toast: None,
             spinner_tick: 0,
@@ -1082,20 +1086,23 @@ impl App {
                     return;
                 }
                 let query = args.trim();
-                if name == "search" && !query.is_empty() {
+                let low = query.to_ascii_lowercase();
+                let all_workspaces = matches!(low.as_str(), "--all" | "all");
+                let filter_query = if all_workspaces { "" } else { query };
+                if name == "search" && !filter_query.is_empty() {
                     self.emit(TuiAction::SearchSessions {
-                        query: query.to_string(),
+                        query: filter_query.to_string(),
                     });
                     return;
                 }
-                if !query.is_empty() {
+                if !filter_query.is_empty() {
                     let matches: Vec<&SessionSummary> = self
                         .sessions
                         .iter()
                         .filter(|s| {
-                            s.id.as_str() == query
-                                || s.id.as_str().starts_with(query)
-                                || s.id.short() == query
+                            s.id.as_str() == filter_query
+                                || s.id.as_str().starts_with(filter_query)
+                                || s.id.short() == filter_query
                         })
                         .collect();
                     if matches.len() == 1 {
@@ -1106,31 +1113,29 @@ impl App {
                         return;
                     }
                 }
-                let items: Vec<(String, SessionSummary)> = self
-                    .sessions
-                    .iter()
-                    .map(|s| {
-                        (
-                            format!(
-                                "{} {} {} {} {} {}",
-                                s.title,
-                                s.cwd,
-                                s.provider,
-                                s.model,
-                                s.id.short(),
-                                s.id.as_str()
-                            ),
-                            s.clone(),
-                        )
-                    })
-                    .collect();
-                let mut picker = PickerState::new("Sessions", items, "No sessions yet");
-                if !query.is_empty() {
-                    picker.query = query.to_string();
+                self.sessions_all_workspaces = all_workspaces;
+                let source = if all_workspaces {
+                    &self.all_sessions
+                } else {
+                    &self.sessions
+                };
+                let items = session_picker_items(source);
+                let title = if all_workspaces {
+                    "Sessions (all workspaces)"
+                } else {
+                    "Sessions"
+                };
+                let mut picker = PickerState::new(title, items, "No sessions yet");
+                if !filter_query.is_empty() {
+                    picker.query = filter_query.to_string();
                     picker.refilter();
                 }
                 self.overlay = Some(Overlay::Sessions(picker));
-                self.emit(TuiAction::ListSessions);
+                if all_workspaces {
+                    self.emit(TuiAction::ListAllSessions);
+                } else {
+                    self.emit(TuiAction::ListSessions);
+                }
             }
             "connect" | "login" if !self.manages_providers => self.toast(
                 NoticeLevel::Info,
@@ -1877,6 +1882,21 @@ impl App {
                     self.overlay = Some(Overlay::Palette(p));
                 }
             }
+            Overlay::Sessions(mut p)
+                if ctrl && matches!(key.code, KeyCode::Char('a') | KeyCode::Char('A')) =>
+            {
+                self.sessions_all_workspaces = !self.sessions_all_workspaces;
+                if self.sessions_all_workspaces {
+                    p.title = "Sessions (all workspaces)".into();
+                    p.set_items(session_picker_items(&self.all_sessions));
+                    self.emit(TuiAction::ListAllSessions);
+                } else {
+                    p.title = "Sessions".into();
+                    p.set_items(session_picker_items(&self.sessions));
+                    self.emit(TuiAction::ListSessions);
+                }
+                self.overlay = Some(Overlay::Sessions(p));
+            }
             Overlay::Sessions(mut p) => match list_nav(&mut p, key) {
                 ListNav::Cancel => {}
                 ListNav::Enter => {
@@ -1887,11 +1907,24 @@ impl App {
                         );
                         self.overlay = Some(Overlay::Sessions(p));
                     } else if let Some(s) = p.current().cloned() {
-                        self.input.clear();
-                        self.emit(TuiAction::LoadSnapshot {
-                            session_id: s.id.clone(),
-                            switch: true,
-                        });
+                        if self.sessions_all_workspaces
+                            && !s.cwd.is_empty()
+                            && s.cwd != self.session.meta.cwd
+                        {
+                            let quoted = format!("'{}'", s.cwd.replace('\'', r"'\''"));
+                            let cmd = format!("cd {quoted} && angus --resume {}", s.id.as_str());
+                            self.clipboard = Some(cmd.clone());
+                            self.toast(
+                                NoticeLevel::Info,
+                                format!("Different workspace · run (copied): {cmd}"),
+                            );
+                        } else {
+                            self.input.clear();
+                            self.emit(TuiAction::LoadSnapshot {
+                                session_id: s.id.clone(),
+                                switch: true,
+                            });
+                        }
                     } else {
                         self.overlay = Some(Overlay::Sessions(p));
                     }
@@ -2743,26 +2776,21 @@ impl App {
             ActionResult::Sessions(res) => match res {
                 Ok(list) => {
                     self.sessions = list;
-                    if let Some(Overlay::Sessions(p)) = &mut self.overlay {
-                        let items: Vec<(String, SessionSummary)> = self
-                            .sessions
-                            .iter()
-                            .map(|s| {
-                                (
-                                    format!(
-                                        "{} {} {} {} {} {}",
-                                        s.title,
-                                        s.cwd,
-                                        s.provider,
-                                        s.model,
-                                        s.id.short(),
-                                        s.id.as_str()
-                                    ),
-                                    s.clone(),
-                                )
-                            })
-                            .collect();
-                        p.set_items(items);
+                    if !self.sessions_all_workspaces
+                        && let Some(Overlay::Sessions(p)) = &mut self.overlay
+                    {
+                        p.set_items(session_picker_items(&self.sessions));
+                    }
+                }
+                Err(e) => self.toast(NoticeLevel::Error, format!("Could not list sessions: {e}")),
+            },
+            ActionResult::AllSessions(res) => match res {
+                Ok(list) => {
+                    self.all_sessions = list;
+                    if self.sessions_all_workspaces
+                        && let Some(Overlay::Sessions(p)) = &mut self.overlay
+                    {
+                        p.set_items(session_picker_items(&self.all_sessions));
                     }
                 }
                 Err(e) => self.toast(NoticeLevel::Error, format!("Could not list sessions: {e}")),
@@ -3319,6 +3347,26 @@ impl App {
         });
         true
     }
+}
+
+fn session_picker_items(sessions: &[SessionSummary]) -> Vec<(String, SessionSummary)> {
+    sessions
+        .iter()
+        .map(|s| {
+            (
+                format!(
+                    "{} {} {} {} {} {}",
+                    s.title,
+                    s.cwd,
+                    s.provider,
+                    s.model,
+                    s.id.short(),
+                    s.id.as_str()
+                ),
+                s.clone(),
+            )
+        })
+        .collect()
 }
 
 fn parse_model_default_arg(trimmed: &str) -> Option<&str> {

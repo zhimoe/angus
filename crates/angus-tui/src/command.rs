@@ -38,8 +38,8 @@ pub const COMMANDS: &[SlashCommand] = &[
     SlashCommand {
         group: "Sessions",
         name: "resume",
-        args: "[session]",
-        description: "Resume a previous session",
+        args: "[session|--all]",
+        description: "Resume a previous session (Ctrl+A toggles all workspaces)",
     },
     SlashCommand {
         group: "Sessions",

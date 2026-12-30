@@ -1213,6 +1213,18 @@ impl AgentRuntime {
     pub async fn list_sessions(&self) -> Result<Vec<SessionSummary>, RuntimeError> {
         // Ensure workspace root itself is valid before filtering.
         let _root = ValidatedWorkspacePath::canonical_root(&self.inner.config.workspace)?;
+        self.collect_sessions(false).await
+    }
+
+    /// List sessions across all workspaces on disk, newest first.
+    pub async fn list_all_sessions(&self) -> Result<Vec<SessionSummary>, RuntimeError> {
+        self.collect_sessions(true).await
+    }
+
+    async fn collect_sessions(
+        &self,
+        all_workspaces: bool,
+    ) -> Result<Vec<SessionSummary>, RuntimeError> {
         // Prefer live metadata for loaded sessions; fall back to disk.
         let mut summaries: Vec<SessionSummary> = self
             .inner
@@ -1221,7 +1233,9 @@ impl AgentRuntime {
             .await?
             .into_iter()
             .filter(|s| {
-                ValidatedWorkspacePath::resolve(&self.inner.config.workspace, Some(&s.cwd)).is_ok()
+                all_workspaces
+                    || ValidatedWorkspacePath::resolve(&self.inner.config.workspace, Some(&s.cwd))
+                        .is_ok()
             })
             .collect();
         let handles: HashMap<SessionId, Arc<SessionHandle>> = {
