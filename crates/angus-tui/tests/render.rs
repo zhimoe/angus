@@ -1203,7 +1203,7 @@ fn clear_and_resume_slash_commands_work() {
         other => panic!("expected Sessions overlay, got {other:?}"),
     }
     let text = render(&mut app, &mut terminal, &mut cache);
-    assert!(text.contains("Sessions"), "{text}");
+    assert!(text.contains("Resume session"), "{text}");
 }
 
 #[test]
@@ -2282,7 +2282,12 @@ fn resume_supports_all_flag_ctrl_a_toggle_and_cross_workspace_copy() {
             .any(|a| matches!(a, TuiAction::ListSessions))
     );
     let screen = render(&mut app, &mut terminal, &mut cache);
+    assert!(screen.contains("Resume session"), "{screen}");
     assert!(screen.contains("Ctrl+A all workspaces"), "{screen}");
+    assert!(
+        screen.contains("4 msgs · /Users/dev/project · "),
+        "{screen}"
+    );
 
     // Ctrl+A toggles to all workspaces and emits ListAllSessions.
     app.handle_key(key(KeyCode::Char('a'), KeyModifiers::CONTROL));
@@ -2293,12 +2298,19 @@ fn resume_supports_all_flag_ctrl_a_toggle_and_cross_workspace_copy() {
             .any(|a| matches!(a, TuiAction::ListAllSessions))
     );
     let screen_all = render(&mut app, &mut terminal, &mut cache);
-    assert!(screen_all.contains("all workspaces"), "{screen_all}");
+    assert!(
+        screen_all.contains("Resume session (all workspaces)"),
+        "{screen_all}"
+    );
     assert!(
         screen_all.contains("Ctrl+A current workspace"),
         "{screen_all}"
     );
     assert!(screen_all.contains("Other folder chat"), "{screen_all}");
+    assert!(
+        screen_all.contains("12 msgs · /Users/dev/other-repo · "),
+        "{screen_all}"
+    );
 
     // Pressing Enter on the foreign session copies the cd + angus --resume command.
     app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));

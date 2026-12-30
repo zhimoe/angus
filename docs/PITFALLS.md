@@ -68,3 +68,4 @@
   - 粘贴本地图片路径（含 Rex `Cmd+V` 生成的 `/var/folders/.../rex-clipboard-*.png`、Finder 拖图、引号/反斜杠转义及 `file://` URL）、macOS 空粘贴回退剪贴板、或按下 `Ctrl+V` / `Alt+V` / `/paste` 时，读取并按魔数校验图片（PNG/JPEG/GIF/WebP，`<= 10 MiB`）附加到草稿，并在输入框光标处插入原子 `[Image #N]` chip（纯 ASCII `EAW=N`）；退格/删除整块移除 chip 与对应附件，`/paste clear` 清空全部草稿图片。
   - 历史区用户消息优先保留行内 `[Image #N]` 标记（纯图或外置图片时展示 `[Image #1]` 等徽标），绝不向用户消息或斜杠解析泄露临时文件路径。
   - 单行以 `/` 开头但首词包含第二个 `/` 或 `\`（如 `/var/folders/...`）的输入视为路径而非斜杠命令，不得报 `Unknown command`。
+- **`/resume` 历史会话统一展示顺序（与 Mote / Niya 共享契约）**：支持 `/resume --all` 与弹窗内 `Ctrl+A` 切换当前/全部工作区；每项固定双行：第 1 行 `▸ <标题>`（当前会话追加 `  ✓ current`），第 2 行 `  <YYYY-MM-DD HH:MM> · <N msgs> · <workspace> · <short-id>`；底栏提示 `↑/↓ select · Ctrl+A all workspaces · Enter resume · Esc cancel`。

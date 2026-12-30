@@ -1121,9 +1121,9 @@ impl App {
                 };
                 let items = session_picker_items(source);
                 let title = if all_workspaces {
-                    "Sessions (all workspaces)"
+                    "Resume session (all workspaces)"
                 } else {
-                    "Sessions"
+                    "Resume session"
                 };
                 let mut picker = PickerState::new(title, items, "No sessions yet");
                 if !filter_query.is_empty() {
@@ -1887,11 +1887,11 @@ impl App {
             {
                 self.sessions_all_workspaces = !self.sessions_all_workspaces;
                 if self.sessions_all_workspaces {
-                    p.title = "Sessions (all workspaces)".into();
+                    p.title = "Resume session (all workspaces)".into();
                     p.set_items(session_picker_items(&self.all_sessions));
                     self.emit(TuiAction::ListAllSessions);
                 } else {
-                    p.title = "Sessions".into();
+                    p.title = "Resume session".into();
                     p.set_items(session_picker_items(&self.sessions));
                     self.emit(TuiAction::ListSessions);
                 }

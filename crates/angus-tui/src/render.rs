@@ -3917,67 +3917,95 @@ fn select_row(spans: Vec<Span<'static>>, selected: bool, width: usize) -> Line<'
 }
 
 fn render_sessions(frame: &mut Frame, app: &App, p: &PickerState<SessionSummary>, area: Rect) {
-    let width = area.width.saturating_sub(8).clamp(50, 86);
-    let height = area.height.saturating_sub(6).clamp(10, 22);
+    let width = area.width.saturating_sub(8).clamp(50, 92);
+    let height = area.height.saturating_sub(4).clamp(10, 26);
     let Some((_outer, inner)) = modal_shell(frame, area, width, height, &p.title, Theme::ACCENT)
     else {
         return;
     };
     let w = inner.width as usize;
-    let now = app.now_ms();
-    let mut lines = picker_lines(p, inner.height as usize, |s, sel, _| {
-        let clean_title = sanitize_text(&s.title);
-        let title = if clean_title.trim().is_empty() {
-            "untitled"
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    lines.push(Line::from(vec![
+        Span::styled(
+            "Filter: ",
+            Style::new().fg(Theme::ACCENT).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(p.query.clone(), Style::new().fg(Theme::TEXT)),
+        Span::styled("█", Style::new().fg(Theme::ACCENT)),
+    ]));
+    lines.push(Line::from(Span::styled(
+        "─".repeat(w.min(40)),
+        Theme::faint(),
+    )));
+    if p.filtered.is_empty() {
+        lines.push(Line::from(Span::styled("  No matches", Theme::muted())));
+    } else {
+        // Unified 2-line resume item layout across Mote / Angus / Niya:
+        // Line 1: ▸ <title>  ✓ current
+        // Line 2:   <YYYY-MM-DD HH:MM> · <N msgs> · <workspace> · <short-id>
+        let visible_items = ((inner.height as usize).saturating_sub(4) / 2).max(1);
+        let start = if p.selected >= visible_items {
+            p.selected + 1 - visible_items
         } else {
-            clean_title.as_str()
+            0
         };
-        let mut spans = vec![
-            Span::raw(if sel { "▸ " } else { "  " }),
-            Span::styled(truncate_width(title, 28), Style::new().fg(Theme::TEXT)),
-        ];
-        spans.push(Span::styled(format!("  #{}", s.id.short()), Theme::faint()));
-        spans.push(Span::styled(
-            format!(
-                "  {}/{}",
-                sanitize_text(&s.provider),
-                sanitize_text(&s.model)
-            ),
-            Theme::muted(),
-        ));
-        spans.push(Span::styled(
-            format!("  {}", relative_time(s.updated_at, now)),
-            Theme::faint(),
-        ));
-        if s.id == app.session.meta.id {
-            spans.push(Span::styled("  ✓ current", Style::new().fg(Theme::GREEN)));
+        for (row, &idx) in p
+            .filtered
+            .iter()
+            .enumerate()
+            .skip(start)
+            .take(visible_items)
+        {
+            let (_, s) = &p.items[idx];
+            let sel = row == p.selected;
+            let clean_title = sanitize_text(&s.title);
+            let title = if clean_title.trim().is_empty() {
+                "Untitled session"
+            } else {
+                clean_title.as_str()
+            };
+            let is_current = s.id == app.session.meta.id;
+            let title_room = if is_current {
+                w.saturating_sub(14).max(10)
+            } else {
+                w.saturating_sub(3).max(10)
+            };
+            let mut title_spans = vec![
+                Span::raw(if sel { "▸ " } else { "  " }),
+                Span::styled(
+                    truncate_width(title, title_room),
+                    Style::new().fg(Theme::TEXT),
+                ),
+            ];
+            if is_current {
+                title_spans.push(Span::styled("  ✓ current", Style::new().fg(Theme::GREEN)));
+            }
+            lines.push(select_row(title_spans, sel, w));
+
+            let mut meta_parts = vec![
+                crate::text::format_session_timestamp(s.updated_at),
+                crate::text::format_message_count(s.item_count),
+            ];
+            let cwd_disp = display_cwd(&sanitize_text(&s.cwd));
+            if !cwd_disp.is_empty() {
+                meta_parts.push(truncate_width(&cwd_disp, 24));
+            }
+            meta_parts.push(s.id.short().to_string());
+            let meta = truncate_width(&meta_parts.join(" · "), w.saturating_sub(3).max(10));
+            let meta_spans = vec![Span::styled(format!("  {meta}"), Theme::muted())];
+            lines.push(select_row(meta_spans, sel, w));
         }
-        select_row(spans, sel, w)
-    });
+    }
     let scope_hint = if app.sessions_all_workspaces {
         "Ctrl+A current workspace"
     } else {
         "Ctrl+A all workspaces"
     };
-    if let Some(s) = p.current() {
-        lines.push(picker_footer("", w));
-        lines.push(picker_footer(
-            &format!("cwd: {}", display_cwd(&sanitize_text(&s.cwd))),
-            w,
-        ));
-        let clean_preview = sanitize_text(&s.preview);
-        let footer = if clean_preview.is_empty() {
-            format!("{scope_hint} · Enter open · Esc close")
-        } else {
-            format!("preview: {clean_preview} · {scope_hint} · Enter open")
-        };
-        lines.push(picker_footer(&footer, w));
-    } else {
-        lines.push(picker_footer(
-            &format!("{scope_hint} · Enter open · Esc close"),
-            w,
-        ));
-    }
+    lines.push(picker_footer("", w));
+    lines.push(picker_footer(
+        &format!("↑/↓ select · {scope_hint} · Enter resume · Esc cancel"),
+        w,
+    ));
     frame.render_widget(
         Paragraph::new(Text::from(lines)).style(Theme::panel()),
         inner,
