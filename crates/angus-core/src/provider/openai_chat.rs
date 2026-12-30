@@ -492,7 +492,20 @@ pub fn build_body(cfg: &OpenAiChatConfig, req: &ModelRequest) -> Value {
         messages.push(json!({"role": "system", "content": system_parts.join("\n\n")}));
     }
 
-    for msg in conversation {
+    // For DeepSeek hybrid thinking models, reasoning_content is only needed for
+    // assistant tool-call steps within the active user turn; older completed
+    // turns should not replay stale reasoning blocks that bloat context and
+    // break KV cache prefixes.
+    let last_user_turn_idx = conversation.iter().rposition(|m| {
+        m.role == Role::User
+            && (m.content.is_empty()
+                || m.content
+                    .iter()
+                    .any(|b| !matches!(b, ContentBlock::ToolResult { .. })))
+    });
+    let deepseek_thinking = is_deepseek_thinking_model(&req.model);
+
+    for (msg_idx, msg) in conversation.into_iter().enumerate() {
         match msg.role {
             Role::System => {}
             Role::User => {
@@ -591,10 +604,12 @@ pub fn build_body(cfg: &OpenAiChatConfig, req: &ModelRequest) -> Value {
                         obj.insert("content".into(), json!(text));
                     }
                 }
-                if cfg.reasoning_replay
-                    && !reasoning.is_empty()
-                    && (!is_deepseek_thinking_model(&req.model) || !req.tools.is_empty())
-                {
+                let replay_allowed = if deepseek_thinking {
+                    !req.tools.is_empty() && last_user_turn_idx.map(|u| msg_idx > u).unwrap_or(true)
+                } else {
+                    true
+                };
+                if cfg.reasoning_replay && !reasoning.is_empty() && replay_allowed {
                     obj.insert("reasoning_content".into(), json!(reasoning));
                 }
                 messages.push(Value::Object(obj));
@@ -1021,6 +1036,76 @@ mod tests {
         assert_eq!(body["max_tokens"], 100);
         assert_eq!(body["tools"][0]["function"]["name"], "read");
         assert_eq!(body["stream_options"]["include_usage"], true);
+    }
+
+    #[test]
+    fn deepseek_thinking_skips_reasoning_replay_from_completed_turns() {
+        let cfg = OpenAiChatConfig {
+            reasoning_replay: true,
+            ..OpenAiChatConfig::new("https://api.deepseek.com/v1", Some("k".into()), vec![])
+        };
+        let req = ModelRequest {
+            model: "deepseek-flash".into(),
+            system: vec!["sys".into()],
+            messages: vec![
+                Message::user("turn 1"),
+                Message::new(
+                    Role::Assistant,
+                    vec![
+                        ContentBlock::Thinking {
+                            text: "old reasoning".into(),
+                            signature: None,
+                            redacted: None,
+                            model: None,
+                        },
+                        ContentBlock::Text {
+                            text: "answer 1".into(),
+                        },
+                    ],
+                ),
+                Message::user("turn 2"),
+                Message::new(
+                    Role::Assistant,
+                    vec![
+                        ContentBlock::Thinking {
+                            text: "active reasoning".into(),
+                            signature: None,
+                            redacted: None,
+                            model: None,
+                        },
+                        ContentBlock::ToolUse {
+                            id: CallId::from("call_2"),
+                            name: "read".into(),
+                            input: json!({"path": "a.rs"}),
+                        },
+                    ],
+                ),
+                Message::new(
+                    Role::User,
+                    vec![ContentBlock::ToolResult {
+                        tool_use_id: CallId::from("call_2"),
+                        content: "ok".into(),
+                        is_error: false,
+                        name: None,
+                    }],
+                ),
+            ],
+            tools: vec![ToolSpec {
+                name: "read".into(),
+                description: "Read".into(),
+                input_schema: json!({"type": "object"}),
+            }],
+            max_output_tokens: 100,
+            effort: None,
+        };
+        let body = build_body(&cfg, &req);
+        let msgs = body["messages"].as_array().unwrap();
+        // msgs: [0]=system, [1]=user(turn 1), [2]=assistant(turn 1), [3]=user(turn 2), [4]=assistant(turn 2), [5]=tool
+        assert!(
+            msgs[2].get("reasoning_content").is_none(),
+            "completed turn reasoning must not be replayed"
+        );
+        assert_eq!(msgs[4]["reasoning_content"], "active reasoning");
     }
 
     #[test]
