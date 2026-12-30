@@ -1,15 +1,15 @@
-# `@ris/sdk` — TypeScript HTTP/SSE SDK for RIS
+# `@angus/sdk` — TypeScript HTTP/SSE SDK for ANGUS
 
-Zero-dependency TypeScript client targeting Node >= 18 and modern browsers for the RIS Agent Runtime `/v1/*` API.
+Zero-dependency TypeScript client targeting Node >= 18 and modern browsers for the ANGUS Agent Runtime `/v1/*` API.
 
 ## Usage
 
 ```ts
-import { RisClient } from "@ris/sdk";
+import { AngusClient } from "@angus/sdk";
 
-const client = new RisClient({
+const client = new AngusClient({
   baseUrl: "http://127.0.0.1:8787",
-  token: process.env.RIS_SERVER_TOKEN,
+  token: process.env.ANGUS_SERVER_TOKEN,
 });
 
 const session = await client.createSession({ mode: "default" });

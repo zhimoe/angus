@@ -27,12 +27,12 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Build ris-cli (release)
-        run: cargo build --release --locked -p ris-cli --target aarch64-apple-darwin
+      - name: Build angus-cli (release)
+        run: cargo build --release --locked -p angus-cli --target aarch64-apple-darwin
 
       - name: Verify Mach-O arm64 executable
         run: |
-          BIN=target/aarch64-apple-darwin/release/ris
+          BIN=target/aarch64-apple-darwin/release/angus
           test -f "$BIN"
           file "$BIN"
           lipo -archs "$BIN"
@@ -40,6 +40,6 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: ris-macos-arm64
-          path: target/aarch64-apple-darwin/release/ris
+          name: angus-macos-arm64
+          path: target/aarch64-apple-darwin/release/angus
           if-no-files-found: error

@@ -31,16 +31,16 @@ jobs:
       - name: Install cargo-zigbuild
         run: cargo install cargo-zigbuild --locked
 
-      - name: Cross-compile ris.exe
+      - name: Cross-compile angus.exe
         run: ./scripts/build-windows.sh
 
       - name: Verify PE executable
         run: |
-          test -f target/x86_64-pc-windows-gnu/release/ris.exe
-          file target/x86_64-pc-windows-gnu/release/ris.exe
+          test -f target/x86_64-pc-windows-gnu/release/angus.exe
+          file target/x86_64-pc-windows-gnu/release/angus.exe
 
       - uses: actions/upload-artifact@v4
         with:
-          name: ris-windows-x64
-          path: target/x86_64-pc-windows-gnu/release/ris.exe
+          name: angus-windows-x64
+          path: target/x86_64-pc-windows-gnu/release/angus.exe
           if-no-files-found: error

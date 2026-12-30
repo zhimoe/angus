@@ -13,9 +13,9 @@
 
 ## 架构边界与硬不变量
 
-- **5-Crate 单向依赖**：`ris-wire`（L0）← `ris-core`（L1）← `ris-server`（L2）；`ris-tui`（L2）仅依赖 `ris-wire` DTO；`ris-cli`（L3）为唯一组合根。由 `python3 scripts/check-workspace.py` 强制校验。
-- **测试耦合文档**：`crates/ris-core/src/config.rs` 直接解析 [README.md](README.md) 中的 TOML 配置示例，修改 README 配置块后必须运行 `cargo test`。
-- **明确非目标**：Windows 不做原生 OS 文件/网络沙箱；多租户认证与租户隔离由外层网关承担，不在单实例 `ris serve` 内实现。
+- **5-Crate 单向依赖**：`angus-wire`（L0）← `angus-core`（L1）← `angus-server`（L2）；`angus-tui`（L2）仅依赖 `angus-wire` DTO；`angus-cli`（L3）为唯一组合根。由 `python3 scripts/check-workspace.py` 强制校验。
+- **测试耦合文档**：`crates/angus-core/src/config.rs` 直接解析 [README.md](README.md) 中的 TOML 配置示例，修改 README 配置块后必须运行 `cargo test`。
+- **明确非目标**：Windows 不做原生 OS 文件/网络沙箱；多租户认证与租户隔离由外层网关承担，不在单实例 `angus serve` 内实现。
 
 ## 验证门禁
 

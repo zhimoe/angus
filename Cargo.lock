@@ -1705,7 +1705,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "ris-cli"
+name = "angus-cli"
 version = "0.7.0"
 dependencies = [
  "async-trait",
@@ -1714,10 +1714,10 @@ dependencies = [
  "clap",
  "futures-util",
  "libc",
- "ris-core",
- "ris-server",
- "ris-tui",
- "ris-wire",
+ "angus-core",
+ "angus-server",
+ "angus-tui",
+ "angus-wire",
  "serde",
  "serde_json",
  "tempfile",
@@ -1728,7 +1728,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "ris-core"
+name = "angus-core"
 version = "0.7.0"
 dependencies = [
  "async-trait",
@@ -1740,7 +1740,7 @@ dependencies = [
  "libc",
  "regex",
  "reqwest",
- "ris-wire",
+ "angus-wire",
  "serde",
  "serde_json",
  "sha2",
@@ -1756,15 +1756,15 @@ dependencies = [
 ]
 
 [[package]]
-name = "ris-server"
+name = "angus-server"
 version = "0.7.0"
 dependencies = [
  "async-trait",
  "axum",
  "futures-util",
  "reqwest",
- "ris-core",
- "ris-wire",
+ "angus-core",
+ "angus-wire",
  "serde",
  "serde_json",
  "tempfile",
@@ -1773,14 +1773,14 @@ dependencies = [
 ]
 
 [[package]]
-name = "ris-tui"
+name = "angus-tui"
 version = "0.7.0"
 dependencies = [
  "async-trait",
  "crossterm",
  "futures-util",
  "ratatui",
- "ris-wire",
+ "angus-wire",
  "serde_json",
  "tempfile",
  "tokio",
@@ -1788,7 +1788,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "ris-wire"
+name = "angus-wire"
 version = "0.7.0"
 dependencies = [
  "base64",

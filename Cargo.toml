@@ -1,11 +1,11 @@
 [workspace]
 resolver = "3"
 members = [
-    "crates/ris-wire",
-    "crates/ris-core",
-    "crates/ris-tui",
-    "crates/ris-server",
-    "crates/ris-cli",
+    "crates/angus-wire",
+    "crates/angus-core",
+    "crates/angus-tui",
+    "crates/angus-server",
+    "crates/angus-cli",
 ]
 
 [workspace.package]
@@ -61,7 +61,7 @@ uuid = { version = "1", features = ["v4", "serde"] }
 url = "2"
 
 # Internal crates (path dependencies keep the dependency DAG explicit).
-ris-wire = { path = "crates/ris-wire" }
-ris-core = { path = "crates/ris-core" }
-ris-tui = { path = "crates/ris-tui" }
-ris-server = { path = "crates/ris-server" }
+angus-wire = { path = "crates/angus-wire" }
+angus-core = { path = "crates/angus-core" }
+angus-tui = { path = "crates/angus-tui" }
+angus-server = { path = "crates/angus-server" }

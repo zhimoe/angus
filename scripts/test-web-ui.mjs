@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * Real headless Chromium browser test for the embedded Web UI
- * (`crates/ris-server/src/web/index.html`).
+ * (`crates/angus-server/src/web/index.html`).
  *
  * Verifies:
  * 1. After receiving SSE `event: resync`, when the first snapshot reload fails
@@ -24,7 +24,7 @@ import { fileURLToPath } from "node:url";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, "..");
 const webHtml = fs.readFileSync(
-  path.join(repoRoot, "crates/ris-server/src/web/index.html"),
+  path.join(repoRoot, "crates/angus-server/src/web/index.html"),
   "utf8"
 );
 
@@ -250,7 +250,7 @@ async function main() {
   const baseUrl = `http://127.0.0.1:${port}`;
 
   const chromeBin = findChrome();
-  const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), "ris-webui-test-"));
+  const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), "angus-webui-test-"));
   const chrome = spawn(
     chromeBin,
     [

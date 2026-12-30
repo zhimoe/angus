@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { RisClient } from "../dist/index.js";
+import { AngusClient } from "../dist/index.js";
 
 function makeStream(chunks, { keepOpen = false } = {}) {
   const encoder = new TextEncoder();
@@ -30,7 +30,7 @@ function makeStream(chunks, { keepOpen = false } = {}) {
 }
 
 function makeClient(stream) {
-  return new RisClient({
+  return new AngusClient({
     baseUrl: "http://127.0.0.1:0",
     fetch: async () =>
       new Response(stream, {

@@ -1,0 +1,27 @@
+[package]
+name = "angus-wire"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description.workspace = true
+
+[features]
+default = ["client"]
+client = [
+    "dep:futures-util",
+    "dep:reqwest",
+    "dep:thiserror",
+]
+
+[dependencies]
+base64.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+
+futures-util = { workspace = true, optional = true }
+reqwest = { workspace = true, optional = true }
+thiserror = { workspace = true, optional = true }
+
+[lints]
+workspace = true

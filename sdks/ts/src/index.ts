@@ -1,5 +1,5 @@
 /**
- * Zero-dependency TypeScript HTTP/SSE client for the RIS Agent Runtime (`/v1/*`).
+ * Zero-dependency TypeScript HTTP/SSE client for the ANGUS Agent Runtime (`/v1/*`).
  */
 
 export type PermissionMode = "plan" | "default" | "accept_edits" | "yolo";
@@ -131,29 +131,29 @@ export interface RuntimeDiagnostics {
   total_evictions: number;
 }
 
-export class RisApiError extends Error {
+export class AngusApiError extends Error {
   constructor(
     public readonly status: number,
     public readonly code: string | undefined,
     message: string
   ) {
     super(message);
-    this.name = "RisApiError";
+    this.name = "AngusApiError";
   }
 }
 
-export interface RisClientOptions {
+export interface AngusClientOptions {
   baseUrl: string;
   token?: string;
   fetch?: typeof globalThis.fetch;
 }
 
-export class RisClient {
+export class AngusClient {
   private readonly baseUrl: string;
   private readonly token?: string;
   private readonly fetchImpl: typeof globalThis.fetch;
 
-  constructor(options: RisClientOptions) {
+  constructor(options: AngusClientOptions) {
     this.baseUrl = options.baseUrl.replace(/\/+$/, "");
     this.token = options.token;
     this.fetchImpl = options.fetch ?? globalThis.fetch;
@@ -192,7 +192,7 @@ export class RisClient {
       } catch {
         // non-JSON error body
       }
-      throw new RisApiError(resp.status, code, msg);
+      throw new AngusApiError(resp.status, code, msg);
     }
     return JSON.parse(text) as T;
   }
@@ -347,7 +347,7 @@ export class RisClient {
     );
     const text = await resp.text();
     if (!resp.ok) {
-      throw new RisApiError(resp.status, undefined, text || resp.statusText);
+      throw new AngusApiError(resp.status, undefined, text || resp.statusText);
     }
     return JSON.parse(text) as ArtifactRecord;
   }
@@ -358,7 +358,7 @@ export class RisClient {
       { headers: this.headers() }
     );
     if (!resp.ok) {
-      throw new RisApiError(resp.status, undefined, await resp.text());
+      throw new AngusApiError(resp.status, undefined, await resp.text());
     }
     return resp.arrayBuffer();
   }
@@ -384,7 +384,7 @@ export class RisClient {
       }
     );
     if (!resp.ok || !resp.body) {
-      throw new RisApiError(resp.status, undefined, await resp.text());
+      throw new AngusApiError(resp.status, undefined, await resp.text());
     }
     const reader = resp.body.getReader();
     const decoder = new TextDecoder();

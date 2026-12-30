@@ -1,0 +1,24 @@
+[package]
+name = "angus-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+angus-wire = { workspace = true, default-features = false }
+angus-core.workspace = true
+axum.workspace = true
+futures-util.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tower-http.workspace = true
+
+[dev-dependencies]
+async-trait.workspace = true
+angus-wire.workspace = true
+reqwest.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

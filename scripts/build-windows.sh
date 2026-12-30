@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Cross-compile the Ris CLI to a Windows x86-64 executable using Zig.
+# Cross-compile the Angus CLI to a Windows x86-64 executable using Zig.
 #
 # Requirements:
 #   - zig on PATH (tested with Zig 0.17.1)
@@ -20,15 +20,15 @@ usage() {
     cat <<'USAGE'
 Usage: scripts/build-windows.sh [--release|--debug]
 
-Cross-compile crates/ris-cli to a Windows x86-64 PE executable via Zig.
+Cross-compile crates/angus-cli to a Windows x86-64 PE executable via Zig.
 
 Options:
-  --release   Optimized build (default) -> target/x86_64-pc-windows-gnu/release/ris.exe
-  --debug     Debug build               -> target/x86_64-pc-windows-gnu/debug/ris.exe
+  --release   Optimized build (default) -> target/x86_64-pc-windows-gnu/release/angus.exe
+  --debug     Debug build               -> target/x86_64-pc-windows-gnu/debug/angus.exe
   -h, --help  Show this help
 
 Environment:
-  RIS_WIN_TARGET   Rust target override; must contain "windows-gnu" or "windows-gnullvm"
+  ANGUS_WIN_TARGET   Rust target override; must contain "windows-gnu" or "windows-gnullvm"
 USAGE
 }
 
@@ -54,7 +54,7 @@ while [ $# -gt 0 ]; do
     esac
 done
 
-TARGET="${RIS_WIN_TARGET:-$TARGET}"
+TARGET="${ANGUS_WIN_TARGET:-$TARGET}"
 case "$TARGET" in
     *windows-gnu*|*windows-gnullvm*) ;;
     *)
@@ -88,13 +88,13 @@ fi
 
 if [ "$DEBUG" -eq 1 ]; then
     PROFILE_DIR="debug"
-    cargo zigbuild -p ris-cli --target "$TARGET"
+    cargo zigbuild -p angus-cli --target "$TARGET"
 else
     PROFILE_DIR="release"
-    cargo zigbuild --release -p ris-cli --target "$TARGET"
+    cargo zigbuild --release -p angus-cli --target "$TARGET"
 fi
 
-OUT="target/$TARGET/$PROFILE_DIR/ris.exe"
+OUT="target/$TARGET/$PROFILE_DIR/angus.exe"
 if [ ! -f "$OUT" ]; then
     echo "error: expected output not found: $OUT" >&2
     exit 1

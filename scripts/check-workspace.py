@@ -14,17 +14,17 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 # Internal production dependency allow-list. Dev-dependencies are checked
 # separately by cargo and are ignored here.
 ALLOWED_INTERNAL_DEPS: dict[str, set[str]] = {
-    "ris-wire": set(),
-    "ris-core": {"ris-wire"},
-    "ris-tui": {"ris-wire"},
-    "ris-server": {"ris-wire", "ris-core"},
+    "angus-wire": set(),
+    "angus-core": {"angus-wire"},
+    "angus-tui": {"angus-wire"},
+    "angus-server": {"angus-wire", "angus-core"},
     # The CLI is the application composition root and may depend on all
     # internal crates.
-    "ris-cli": {
-        "ris-wire",
-        "ris-core",
-        "ris-tui",
-        "ris-server",
+    "angus-cli": {
+        "angus-wire",
+        "angus-core",
+        "angus-tui",
+        "angus-server",
     },
 }
 
