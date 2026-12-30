@@ -1422,109 +1422,48 @@ fn expand_tilde(p: &str) -> PathBuf {
     PathBuf::from(p)
 }
 
-/// Fill model capability defaults for OpenAI-compatible endpoints: known
-/// DeepSeek/OpenAI pricing and capabilities and a model-appropriate output ceiling.
+/// Fill model capability defaults for OpenAI-compatible endpoints from the
+/// unified Model Spec + Wire Compat catalog (embedded offline catalog + optional
+/// `models.dev` cache), falling back gracefully for unknown models.
 pub(crate) fn apply_openai_model_defaults(
     info: &mut ModelInfo,
     configured_max: u32,
     context_window: u32,
 ) {
-    struct Known {
-        default_max: u32,
-        reasoning: bool,
-        pricing: Option<(f64, f64, f64)>,
-        display: Option<&'static str>,
+    if let Some((spec, compat)) = crate::catalog::lookup_model_spec("", &info.id) {
+        let default_max = if spec.limits.output > 0 {
+            spec.limits.output
+        } else {
+            16_384
+        };
+        info.max_output_tokens = if configured_max > 0 {
+            configured_max
+        } else {
+            default_max.min(context_window.max(512))
+        };
+        if spec.cost.input > 0.0 || spec.cost.output > 0.0 {
+            info.input_cost_per_mtok = spec.cost.input;
+            info.output_cost_per_mtok = spec.cost.output;
+            info.cache_read_cost_per_mtok =
+                (spec.cost.cache_read > 0.0).then_some(spec.cost.cache_read);
+        }
+        info.supports_reasoning = spec.capabilities.reasoning;
+        info.supports_vision = Some(spec.capabilities.has_vision());
+        info.supported_efforts = spec.capabilities.efforts;
+        info.compat = Some(compat);
+        if info.display_name.is_none() && !spec.name.is_empty() {
+            info.display_name = Some(spec.name);
+        }
+        return;
     }
-    let id = info.id.to_ascii_lowercase();
-    let known = if id.starts_with("deepseek-flash") {
-        Known {
-            default_max: 65_536,
-            reasoning: true,
-            pricing: Some((0.30, 1.20, 0.006)),
-            display: Some("DeepSeek-V4.1-Flash"),
-        }
-    } else if id.starts_with("deepseek-v4-pro") {
-        Known {
-            default_max: 65_536,
-            reasoning: true,
-            pricing: Some((0.30, 1.20, 0.006)),
-            display: Some("DeepSeek-V4-Pro"),
-        }
-    } else if id.contains("deepseek-v4") {
-        Known {
-            default_max: 65_536,
-            reasoning: true,
-            pricing: Some((0.30, 1.20, 0.006)),
-            display: Some("DeepSeek-V4-Flash"),
-        }
-    } else if id.starts_with("gpt-6.3-astra") {
-        Known {
-            default_max: 131_072,
-            reasoning: true,
-            pricing: Some((8.0, 40.0, 0.40)),
-            display: None,
-        }
-    } else if id.starts_with("gpt-6.2-sol") {
-        Known {
-            default_max: 131_072,
-            reasoning: true,
-            pricing: Some((2.0, 10.0, 0.10)),
-            display: None,
-        }
-    } else if id.starts_with("gpt-6.1-terra") {
-        Known {
-            default_max: 131_072,
-            reasoning: true,
-            pricing: Some((1.0, 5.0, 0.05)),
-            display: None,
-        }
-    } else if id.starts_with("gpt-6-luna") {
-        Known {
-            default_max: 131_072,
-            reasoning: true,
-            pricing: Some((0.10, 0.50, 0.01)),
-            display: None,
-        }
-    } else if id.starts_with("deepseek-chat") {
-        Known {
-            default_max: 16_384,
-            reasoning: false,
-            pricing: Some((0.27, 1.10, 0.07)),
-            display: None,
-        }
-    } else if id.starts_with("deepseek-reasoner") {
-        Known {
-            default_max: 16_384,
-            reasoning: true,
-            pricing: Some((0.55, 2.19, 0.14)),
-            display: None,
-        }
-    } else {
-        Known {
-            default_max: 16_384,
-            reasoning: false,
-            pricing: None,
-            display: None,
-        }
-    };
+
     info.max_output_tokens = if configured_max > 0 {
         configured_max
     } else {
-        known.default_max.min(context_window.max(512))
+        16_384u32.min(context_window.max(512))
     };
-    if let Some((input, output, cache)) = known.pricing {
-        info.input_cost_per_mtok = input;
-        info.output_cost_per_mtok = output;
-        info.cache_read_cost_per_mtok = Some(cache);
-    }
-    if known.reasoning {
-        info.supports_reasoning = true;
-    }
-    if let Some(name) = known.display
-        && info.display_name.is_none()
-    {
-        info.display_name = Some(name.to_string());
-    }
+    // Tri-state permissive pass-through for unknown/new models.
+    info.supports_vision = None;
 }
 
 fn resolve_provider(

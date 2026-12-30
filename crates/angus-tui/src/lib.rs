@@ -5,6 +5,7 @@ pub mod app;
 pub mod command;
 pub mod editor;
 pub mod host;
+pub mod images;
 pub mod markdown;
 pub mod render;
 pub mod text;
@@ -595,6 +596,11 @@ async fn run_loop(
         }
         if let Some(text) = app.clipboard.take() {
             copy_to_clipboard(&text);
+        }
+        if app.clipboard_image_request {
+            app.clipboard_image_request = false;
+            app.apply_clipboard_image(images::read_clipboard_image());
+            immediate = true;
         }
         if app.should_quit {
             break;

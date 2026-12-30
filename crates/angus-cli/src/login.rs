@@ -46,7 +46,7 @@ fn validate_provider_id(id: &str) -> Result<String, String> {
 }
 
 fn supports_live_models(id: &str) -> bool {
-    matches!(id, "deepseek" | "openai" | "gemini")
+    matches!(id, "deepseek" | "openai" | "gemini" | "qwen")
 }
 
 /// Fetch the provider's live model catalog from a blocking context. The TUI
@@ -485,6 +485,18 @@ pub(crate) fn wizard(
     let model = model.trim().to_string();
     if model.is_empty() {
         return Err("empty model ID".into());
+    }
+    if angus_core::catalog::preset(&id).is_none() {
+        let effective_key = key
+            .as_deref()
+            .or_else(|| existing.and_then(|p| p.api_key.as_deref()));
+        angus_core::catalog::validate_custom_provider_params(
+            &id,
+            &base_url,
+            &model,
+            effective_key,
+            can_keep,
+        )?;
     }
 
     let edit = changed || effort.is_some() || existing.is_some_and(|p| p.default_model != model);

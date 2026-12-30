@@ -7,6 +7,10 @@ use crate::command::{
     parse_goal_args, parse_slash, search_commands,
 };
 use crate::host::{ActionResult, TuiAction};
+use crate::images::{
+    ClipboardImageData, DraftImage, chip_ending_at, chip_starting_at, extract_pasted_images,
+    find_image_chip_ids, format_image_chip, is_slash_command_input, strip_image_chips,
+};
 use crate::text::{format_tokens, slice_columns, text_width};
 use crate::theme::Theme;
 use angus_wire::*;
@@ -371,6 +375,10 @@ pub struct App {
     /// Set after a mouse selection is released; the event loop copies it to
     /// the system clipboard without coupling the reducer to system I/O.
     pub clipboard: Option<String>,
+    pub draft_images: Vec<DraftImage>,
+    next_image_id: usize,
+    /// Set by Ctrl+V / Alt+V / `/paste` / macOS empty paste; fulfilled by the event loop.
+    pub clipboard_image_request: bool,
     pub server_time_offset_ms: i64,
     history_path: Option<PathBuf>,
     outbox: Vec<TuiAction>,
@@ -434,6 +442,9 @@ impl App {
             transcript_view: TranscriptView::default(),
             selection: None,
             clipboard: None,
+            draft_images: Vec::new(),
+            next_image_id: 0,
+            clipboard_image_request: false,
             server_time_offset_ms: 0,
             history_path: options.history_path,
             outbox: Vec::new(),
@@ -549,7 +560,7 @@ impl App {
         let Some(body) = t.strip_prefix('/') else {
             return Vec::new();
         };
-        if body.chars().any(|c| c.is_whitespace()) {
+        if body.chars().any(|c| c.is_whitespace()) || body.contains('/') || body.contains('\\') {
             return Vec::new();
         }
         self.visible_commands(filter_commands(body))
@@ -624,8 +635,9 @@ impl App {
             self.present_next_modal();
             return;
         }
-        if !self.input.is_empty() {
+        if !self.input.is_empty() || !self.draft_images.is_empty() {
             self.input.clear();
+            self.clear_draft_images();
             self.slash_selected = 0;
             return;
         }
@@ -652,6 +664,13 @@ impl App {
         if ctrl && matches!(key.code, KeyCode::Char('j') | KeyCode::Char('J')) {
             self.input.insert_newline();
             self.clamp_slash();
+            return;
+        }
+        // Ctrl+V (non-Windows) / Alt+V (all platforms): paste clipboard image.
+        if ((ctrl && !cfg!(target_os = "windows")) || alt)
+            && matches!(key.code, KeyCode::Char('v') | KeyCode::Char('V'))
+        {
+            self.clipboard_image_request = true;
             return;
         }
         match key.code {
@@ -832,8 +851,16 @@ impl App {
         // Editing keys.
         match key.code {
             KeyCode::Backspace if alt => self.input.delete_word_back(),
-            KeyCode::Backspace => self.input.backspace(),
-            KeyCode::Delete => self.input.delete(),
+            KeyCode::Backspace => {
+                if !self.try_delete_image_chip_back() {
+                    self.input.backspace();
+                }
+            }
+            KeyCode::Delete => {
+                if !self.try_delete_image_chip_forward() {
+                    self.input.delete();
+                }
+            }
             KeyCode::Left if ctrl || alt => self.input.move_word_left(),
             KeyCode::Right if ctrl || alt => self.input.move_word_right(),
             KeyCode::Left => {
@@ -882,23 +909,26 @@ impl App {
     }
 
     fn handle_enter(&mut self, queue: bool) {
-        if self.input.text.trim().is_empty() {
+        if self.input.text.trim().is_empty() && self.draft_images.is_empty() {
             return;
         }
         let session_id = self.session_id();
-        if queue && !self.input.text.trim_start().starts_with('/') {
+        if queue && !is_slash_command_input(&self.input.text) {
             if !self.running {
                 return;
             }
             let text = self.input.take_text();
-            self.input.push_history(&text, MAX_HISTORY);
-            self.write_history_line(&text);
+            let images = self.take_submitted_images(&text);
+            if !text.trim().is_empty() {
+                self.input.push_history(&text, MAX_HISTORY);
+                self.write_history_line(&text);
+            }
             self.pending_submit_text = Some(text.clone());
             self.emit(TuiAction::Submit {
                 session_id,
                 req: SubmitRequest {
                     text,
-                    images: vec![],
+                    images,
                     mode: SubmitMode::StartOrQueue,
                     client_id: None,
                     idempotency_key: None,
@@ -932,8 +962,8 @@ impl App {
             });
             return;
         }
-        // Slash commands run locally.
-        if trimmed.starts_with('/') {
+        // Slash commands run locally (never treat absolute file paths like /var/... as commands).
+        if is_slash_command_input(&trimmed) {
             let suggestions = self.slash_suggestions();
             let (name, args) = if !suggestions.is_empty() {
                 let cmd = suggestions[self.slash_selected.min(suggestions.len() - 1)];
@@ -968,11 +998,23 @@ impl App {
             return;
         }
         let text = self.input.take_text();
-        self.input.push_history(&text, MAX_HISTORY);
-        self.write_history_line(&text);
+        let images = self.take_submitted_images(&text);
+        if !text.trim().is_empty() {
+            self.input.push_history(&text, MAX_HISTORY);
+            self.write_history_line(&text);
+        }
         self.pending_submit_text = Some(text.clone());
+        let submit_mode = if self.running && !images.is_empty() {
+            SubmitMode::StartOrQueue
+        } else {
+            SubmitMode::StartOrSteer
+        };
         if self.running {
-            self.activity = "Steering…".into();
+            self.activity = if !images.is_empty() {
+                "Queued…".into()
+            } else {
+                "Steering…".into()
+            };
         } else {
             self.activity = "Starting…".into();
         }
@@ -980,8 +1022,8 @@ impl App {
             session_id,
             req: SubmitRequest {
                 text,
-                images: vec![],
-                mode: SubmitMode::StartOrSteer,
+                images,
+                mode: submit_mode,
                 client_id: None,
                 idempotency_key: None,
                 output_schema: None,
@@ -1554,6 +1596,17 @@ impl App {
                     scroll: 0,
                 }));
             }
+            "paste" => match args.trim().to_ascii_lowercase().as_str() {
+                "clear" | "off" => {
+                    self.clear_draft_images();
+                    let cleaned = strip_image_chips(&self.input.text);
+                    self.input.set_text(cleaned);
+                    self.toast(NoticeLevel::Info, "Cleared attached images");
+                }
+                _ => {
+                    self.clipboard_image_request = true;
+                }
+            },
             "quit" | "exit" => self.should_quit = true,
             other => self.toast(NoticeLevel::Error, format!("Unknown command `/{other}`")),
         }
@@ -2051,6 +2104,62 @@ impl App {
             None => {}
         }
         let mut clean = crate::text::sanitize_text(text);
+        if clean.is_empty() {
+            if cfg!(target_os = "macos") {
+                self.clipboard_image_request = true;
+                self.dirty = true;
+                self.immediate = true;
+            }
+            return;
+        }
+        let ends_space_or_empty = self.input.text[..self.input.cursor].is_empty()
+            || self.input.text[..self.input.cursor].ends_with([' ', '\n']);
+        let mut new_drafts: Vec<DraftImage> = Vec::new();
+        let mut next_id = self.next_image_id;
+        if let Some(extracted) = extract_pasted_images(&clean, ends_space_or_empty, |img| {
+            next_id += 1;
+            let id = next_id;
+            new_drafts.push(DraftImage {
+                id,
+                name: img.name.clone(),
+                bytes: img.bytes,
+                image: img.image.clone(),
+            });
+            format_image_chip(id)
+        }) {
+            self.next_image_id = next_id;
+            self.draft_images.extend(new_drafts);
+            if !extracted.rewritten.is_empty() {
+                self.input.insert(&extracted.rewritten);
+            }
+            if !extracted.attached.is_empty() {
+                if extracted.attached.len() == 1 {
+                    let chip = format_image_chip(self.draft_images.last().map_or(1, |d| d.id));
+                    self.toast(
+                        NoticeLevel::Info,
+                        format!(
+                            "Attached {chip} ({}) · /paste clear removes it",
+                            extracted.attached[0].name
+                        ),
+                    );
+                } else {
+                    self.toast(
+                        NoticeLevel::Info,
+                        format!(
+                            "Attached {} images · /paste clear removes them",
+                            extracted.attached.len()
+                        ),
+                    );
+                }
+            } else if let Some(warn) = extracted.warnings.first() {
+                self.toast(NoticeLevel::Warn, format!("Image paste: {warn}"));
+            }
+            self.slash_selected = 0;
+            self.clamp_slash();
+            self.dirty = true;
+            self.immediate = true;
+            return;
+        }
         if clean.chars().count() > 50_000 {
             clean = clean.chars().take(50_000).collect();
             self.toast(
@@ -2063,6 +2172,97 @@ impl App {
         self.clamp_slash();
         self.dirty = true;
         self.immediate = true;
+    }
+
+    pub fn clear_draft_images(&mut self) {
+        self.draft_images.clear();
+        self.next_image_id = 0;
+    }
+
+    pub fn apply_clipboard_image(&mut self, result: Result<ClipboardImageData, String>) {
+        match result {
+            Ok(img) => {
+                self.next_image_id += 1;
+                let id = self.next_image_id;
+                let chip = format_image_chip(id);
+                let kib = (img.bytes / 1024).max(1);
+                let before = &self.input.text[..self.input.cursor];
+                let prefix = if before.is_empty() || before.ends_with([' ', '\n']) {
+                    ""
+                } else {
+                    " "
+                };
+                self.draft_images.push(DraftImage {
+                    id,
+                    name: img.name,
+                    bytes: img.bytes,
+                    image: img.image,
+                });
+                self.input.insert(&format!("{prefix}{chip} "));
+                self.slash_selected = 0;
+                self.clamp_slash();
+                self.toast(
+                    NoticeLevel::Info,
+                    format!("Attached image {chip} ({kib} KiB) · /paste clear removes it"),
+                );
+            }
+            Err(err) => {
+                self.toast(NoticeLevel::Warn, format!("Image paste: {err}"));
+            }
+        }
+        self.dirty = true;
+        self.immediate = true;
+    }
+
+    fn try_delete_image_chip_back(&mut self) -> bool {
+        if self.draft_images.is_empty() {
+            return false;
+        }
+        let Some((start, id)) = chip_ending_at(&self.input.text, self.input.cursor) else {
+            return false;
+        };
+        self.input.text.drain(start..self.input.cursor);
+        self.input.cursor = start;
+        self.input.history_pos = None;
+        self.input.slash_dismissed = false;
+        self.draft_images.retain(|img| img.id != id);
+        if self.draft_images.is_empty() {
+            self.next_image_id = 0;
+        }
+        true
+    }
+
+    fn try_delete_image_chip_forward(&mut self) -> bool {
+        if self.draft_images.is_empty() {
+            return false;
+        }
+        let Some((end, id)) = chip_starting_at(&self.input.text, self.input.cursor) else {
+            return false;
+        };
+        self.input.text.drain(self.input.cursor..end);
+        self.input.slash_dismissed = false;
+        self.draft_images.retain(|img| img.id != id);
+        if self.draft_images.is_empty() {
+            self.next_image_id = 0;
+        }
+        true
+    }
+
+    fn take_submitted_images(&mut self, text: &str) -> Vec<InputImage> {
+        if self.draft_images.is_empty() {
+            return Vec::new();
+        }
+        let present = find_image_chip_ids(text);
+        let taken = std::mem::take(&mut self.draft_images);
+        self.next_image_id = 0;
+        if text.trim().is_empty() || present.is_empty() {
+            return taken.into_iter().map(|d| d.image).collect();
+        }
+        taken
+            .into_iter()
+            .filter(|d| present.contains(&d.id))
+            .map(|d| d.image)
+            .collect()
     }
 
     // ---------------------------------------------------------------------

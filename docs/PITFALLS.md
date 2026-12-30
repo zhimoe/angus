@@ -64,3 +64,7 @@
 - **斜杠命令精确匹配与忙时守卫**：[command.rs](../crates/angus-tui/src/command.rs) 将精确匹配排在前缀匹配之前（避免 `/mode` 被 `/model` 劫持）；`/mode`/`/status`/`/goal status|stop`/`/effort`/`/changes` 等可在回合运行中执行，而 `/new`/`/clear`/`/sessions`/`/resume` 在运行中拒绝静默切换，避免丢弃活跃回合。
 - **CLI 参数与退休子命令约定**：根命令禁止增加吞噬未知词的自由位置参数，否则 `angus login` / `angus logout` 等已退休命令无法以退出码 `2` 被 Clap 拒绝（无头快捷入口统一使用 `-p`/`--print`）；所有公开参数必须提供帮助文案并在 40 列窄终端下通过 [help.rs](../crates/angus-cli/src/help.rs) 折行测试。
 - **多行粘贴、输入法与退出恢复**：启用 Bracketed Paste 并保留旧终端快速回车/反斜杠续行兜底，确保多行粘贴与中文选词不误提交；正常与异常退出均恢复终端模式、光标与鼠标追踪。
+- **图片粘贴、行内 `[Image #N]` Chip 与斜杠路径消歧（与 Mote / Niya 共享契约）**：
+  - 粘贴本地图片路径（含 Rex `Cmd+V` 生成的 `/var/folders/.../rex-clipboard-*.png`、Finder 拖图、引号/反斜杠转义及 `file://` URL）、macOS 空粘贴回退剪贴板、或按下 `Ctrl+V` / `Alt+V` / `/paste` 时，读取并按魔数校验图片（PNG/JPEG/GIF/WebP，`<= 10 MiB`）附加到草稿，并在输入框光标处插入原子 `[Image #N]` chip（纯 ASCII `EAW=N`）；退格/删除整块移除 chip 与对应附件，`/paste clear` 清空全部草稿图片。
+  - 历史区用户消息优先保留行内 `[Image #N]` 标记（纯图或外置图片时展示 `[Image #1]` 等徽标），绝不向用户消息或斜杠解析泄露临时文件路径。
+  - 单行以 `/` 开头但首词包含第二个 `/` 或 `\`（如 `/var/folders/...`）的输入视为路径而非斜杠命令，不得报 `Unknown command`。

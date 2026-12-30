@@ -46,6 +46,23 @@ impl AddAssign for Usage {
     }
 }
 
+/// Endpoint wire dialect quirks separated from per-model capabilities.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireCompat {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub max_tokens_field: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub thinking_format: String,
+    #[serde(default)]
+    pub requires_reasoning_content: bool,
+    #[serde(default)]
+    pub supports_store: bool,
+    #[serde(default)]
+    pub supports_developer_role: bool,
+    #[serde(default)]
+    pub supports_reasoning_effort: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ModelInfo {
     pub id: String,
@@ -61,6 +78,14 @@ pub struct ModelInfo {
     pub cache_read_cost_per_mtok: Option<f64>,
     #[serde(default)]
     pub supports_reasoning: bool,
+    /// Tri-state vision capability: `Some(true)` supports image input,
+    /// `Some(false)` explicitly rejects image input, `None` unknown (pass-through).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_vision: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub supported_efforts: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compat: Option<WireCompat>,
 }
 
 impl ModelInfo {
@@ -74,6 +99,9 @@ impl ModelInfo {
             output_cost_per_mtok: 0.0,
             cache_read_cost_per_mtok: None,
             supports_reasoning: false,
+            supports_vision: None,
+            supported_efforts: Vec::new(),
+            compat: None,
         }
     }
 

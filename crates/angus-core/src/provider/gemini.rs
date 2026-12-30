@@ -59,6 +59,9 @@ pub fn default_gemini_models() -> Vec<ModelInfo> {
             output_cost_per_mtok: output,
             cache_read_cost_per_mtok: Some(cache_read),
             supports_reasoning: reasoning,
+            supports_vision: Some(true),
+            supported_efforts: Vec::new(),
+            compat: None,
         }
     }
     vec![
@@ -257,6 +260,9 @@ impl ModelProvider for GeminiProvider {
                         output_cost_per_mtok: 0.0,
                         cache_read_cost_per_mtok: None,
                         supports_reasoning: true,
+                        supports_vision: Some(true),
+                        supported_efforts: Vec::new(),
+                        compat: None,
                     });
                 if let Some(dn) = display_name {
                     info.display_name = Some(dn);

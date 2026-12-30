@@ -150,6 +150,12 @@ pub const COMMANDS: &[SlashCommand] = &[
         description: "Copy last assistant reply or code block",
     },
     SlashCommand {
+        group: "Controls",
+        name: "paste",
+        args: "[clear]",
+        description: "Attach a clipboard image or clear attached images",
+    },
+    SlashCommand {
         group: "Extensions",
         name: "memory",
         args: "[list|add|delete]",

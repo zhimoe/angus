@@ -1564,6 +1564,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, cache: &mut RenderCache) {
         } else {
             0
         };
+    let image_h: u16 = if !app.draft_images.is_empty() { 1 } else { 0 };
     let todo_lines = todo_strip_lines(app, transcript_w as usize);
 
     let suggestions = if app.overlay.is_none() {
@@ -1574,12 +1575,14 @@ pub fn draw(frame: &mut Frame, app: &mut App, cache: &mut RenderCache) {
     // Reserve space for input, status and at least one transcript row.
     let spare = area.height.saturating_sub(header_h + input_block_h + 3);
     let sugg_h = (suggestions.len().min(6) as u16).min(spare);
-    let activity_h = activity_h.min(spare - sugg_h);
-    let queue_h = queue_h.min(spare - sugg_h - activity_h);
-    let todo_h = (todo_lines.len() as u16).min(spare - sugg_h - activity_h - queue_h);
+    let image_h = image_h.min(spare - sugg_h);
+    let activity_h = activity_h.min(spare - sugg_h - image_h);
+    let queue_h = queue_h.min(spare - sugg_h - image_h - activity_h);
+    let todo_h = (todo_lines.len() as u16).min(spare - sugg_h - image_h - activity_h - queue_h);
     let hint_h = 1u16;
     let status_h = 1u16;
-    let dock_h = activity_h + queue_h + todo_h + sugg_h + input_block_h + hint_h + status_h;
+    let dock_h =
+        activity_h + queue_h + todo_h + sugg_h + image_h + input_block_h + hint_h + status_h;
     let body_h = area.height.saturating_sub(header_h + dock_h).max(1);
     let body_rect = Rect {
         x: 0,
@@ -1665,6 +1668,19 @@ pub fn draw(frame: &mut Frame, app: &mut App, cache: &mut RenderCache) {
             },
         );
         y += sugg_h;
+    }
+    if image_h > 0 {
+        render_draft_images(
+            frame,
+            app,
+            Rect {
+                x: dock_x,
+                y,
+                width: transcript_w,
+                height: 1,
+            },
+        );
+        y += 1;
     }
     let input_rect = Rect {
         x: dock_x,
@@ -2133,28 +2149,49 @@ fn pad_bg_spans(mut spans: Vec<Span<'static>>, width: usize, bg: Color) -> Vec<S
     spans
 }
 
+fn styled_text_with_image_chips(text: &str, base: Style, chip_style: Style) -> Vec<Span<'static>> {
+    let ranges = crate::images::image_chip_ranges(text);
+    if ranges.is_empty() {
+        return vec![Span::styled(text.to_string(), base)];
+    }
+    let mut spans = Vec::with_capacity(ranges.len() * 2 + 1);
+    let mut pos = 0;
+    for (start, end) in ranges {
+        if start > pos {
+            spans.push(Span::styled(text[pos..start].to_string(), base));
+        }
+        spans.push(Span::styled(text[start..end].to_string(), chip_style));
+        pos = end;
+    }
+    if pos < text.len() {
+        spans.push(Span::styled(text[pos..].to_string(), base));
+    }
+    spans
+}
+
 fn render_user(text: &str, images: usize, width: usize) -> Vec<Line<'static>> {
-    let clean = sanitize_text(text);
+    let mut clean = sanitize_text(text);
+    if images > 0 && crate::images::image_chip_ranges(&clean).is_empty() {
+        let badges = crate::images::format_image_badges(images);
+        if clean.trim().is_empty() {
+            clean = badges;
+        } else {
+            clean = format!("{clean} {badges}");
+        }
+    }
     let bar = Style::new()
         .fg(Theme::ACCENT)
         .bg(Theme::USER_BG)
         .add_modifier(Modifier::BOLD);
     let body = Style::new().fg(Theme::TEXT).bg(Theme::USER_BG);
+    let chip = Style::new()
+        .fg(Theme::ACCENT)
+        .bg(Theme::USER_BG)
+        .add_modifier(Modifier::BOLD);
     let first_prefix = vec![Span::styled("▌ ", bar)];
     let cont_prefix = vec![Span::styled("▌ ", bar)];
-    let spans = vec![Span::styled(clean, body)];
+    let spans = styled_text_with_image_chips(&clean, body, chip);
     let mut lines = wrap_spans(spans, width, first_prefix, cont_prefix);
-    if images > 0 {
-        let mut sp = vec![
-            Span::styled("▌ ", bar),
-            Span::styled(
-                format!("     [{images} image attachment(s)]"),
-                Style::new().fg(Theme::MUTED).bg(Theme::USER_BG),
-            ),
-        ];
-        sp = pad_bg_spans(sp, width, Theme::USER_BG);
-        lines.push(Line::from(sp));
-    }
     for line in lines.iter_mut() {
         let spans = std::mem::take(&mut line.spans);
         line.spans = pad_bg_spans(spans, width, Theme::USER_BG);
@@ -3057,6 +3094,46 @@ fn render_slash_popup(
     );
 }
 
+fn render_draft_images(frame: &mut Frame, app: &App, rect: Rect) {
+    let n = app.draft_images.len();
+    if n == 0 || rect.width < 8 {
+        return;
+    }
+    let width = rect.width as usize;
+    let (tag, detail) = if n == 1 {
+        let d = &app.draft_images[0];
+        let chip = crate::images::format_image_chip(d.id);
+        let kib = (d.bytes / 1024).max(1);
+        (
+            chip,
+            format!("1 image attached · {} ({kib} KiB) · /paste clear", d.name),
+        )
+    } else {
+        let mut chips: Vec<String> = app
+            .draft_images
+            .iter()
+            .take(3)
+            .map(|d| crate::images::format_image_chip(d.id))
+            .collect();
+        if n > 3 {
+            chips.push(format!("+{}", n - 3));
+        }
+        (
+            chips.join(" "),
+            format!("{n} images attached · /paste clear"),
+        )
+    };
+    let room = width.saturating_sub(tag.len() + 3);
+    let line = Line::from(vec![
+        Span::styled(
+            format!(" {tag} "),
+            Style::new().fg(Theme::ACCENT).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(truncate_width(&detail, room), Theme::muted()),
+    ]);
+    frame.render_widget(Paragraph::new(line).style(Theme::base()), rect);
+}
+
 fn render_input(
     frame: &mut Frame,
     app: &App,
@@ -3120,12 +3197,14 @@ fn render_input(
         0
     };
     let shown = total.saturating_sub(start).min(max_rows);
+    let base = Style::new().fg(Theme::TEXT).bg(Theme::SURFACE);
+    let chip = Style::new()
+        .fg(Theme::ACCENT)
+        .bg(Theme::SURFACE)
+        .add_modifier(Modifier::BOLD);
     let mut lines: Vec<Line<'static>> = Vec::new();
     for l in editor_lines.iter().skip(start).take(shown) {
-        lines.push(Line::from(Span::styled(
-            l.clone(),
-            Style::new().fg(Theme::TEXT).bg(Theme::SURFACE),
-        )));
+        lines.push(Line::from(styled_text_with_image_chips(l, base, chip)));
     }
     let p = Paragraph::new(Text::from(lines)).style(Theme::panel());
     frame.render_widget(

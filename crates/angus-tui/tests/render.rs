@@ -71,6 +71,9 @@ fn models_response() -> ModelsResponse {
                 output_cost_per_mtok: 20.0,
                 cache_read_cost_per_mtok: Some(0.2),
                 supports_reasoning: true,
+                supports_vision: Some(true),
+                supported_efforts: Vec::new(),
+                compat: None,
             }],
         }],
         default_provider: Some("anthropic".into()),
@@ -2167,4 +2170,71 @@ fn info_modal_defers_behind_approval_sanitizes_ansi_and_accept_edits_label_is_di
     let screen = render(&mut app, &mut terminal, &mut cache);
     assert!(screen.contains("clean line"), "{screen}");
     assert!(!screen.contains("\x1b["), "ANSI escape leaked:\n{screen}");
+}
+
+#[test]
+fn image_paste_inserts_chip_atomic_backspace_and_avoids_slash_misparse() {
+    let (mut app, mut terminal, mut cache) = harness(snapshot_with(vec![], vec![], false), 100, 30);
+
+    let dir = tempfile::tempdir().unwrap();
+    let img_path = dir.path().join("rex-clipboard-demo.png");
+    let png_bytes: &[u8] = &[
+        0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n', 0, 0, 0, 13, b'I', b'H', b'D', b'R',
+    ];
+    std::fs::write(&img_path, png_bytes).unwrap();
+
+    app.input.set_text("看看这张图");
+    app.handle_paste(&img_path.to_string_lossy());
+    assert_eq!(app.draft_images.len(), 1);
+    assert_eq!(app.input.text, "看看这张图 [Image #1] ");
+    assert!(
+        !app.input.text.contains("rex-clipboard-demo.png"),
+        "raw path leaked into input: {}",
+        app.input.text
+    );
+
+    let screen = render(&mut app, &mut terminal, &mut cache);
+    assert!(screen.contains("[Image #1]"), "{screen}");
+    assert!(screen.contains("1 image attached"), "{screen}");
+
+    // Single Backspace atomically deletes the [Image #1] chip and removes the attachment.
+    app.handle_key(key(KeyCode::Backspace, KeyModifiers::NONE));
+    assert!(app.draft_images.is_empty());
+    assert_eq!(app.input.text, "看看这张图 ");
+
+    // Re-paste and submit: images are attached to SubmitRequest.
+    app.handle_paste(&img_path.to_string_lossy());
+    assert_eq!(app.draft_images.len(), 1);
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    let actions = app.take_actions();
+    let submitted = actions
+        .iter()
+        .find_map(|a| match a {
+            TuiAction::Submit { req, .. } => Some(req),
+            _ => None,
+        })
+        .expect("expected Submit action");
+    assert_eq!(submitted.images.len(), 1);
+    assert_eq!(submitted.images[0].media_type, "image/png");
+    assert!(submitted.text.contains("[Image #1]"));
+    assert!(app.draft_images.is_empty());
+
+    // An absolute non-existent path starting with `/` must not trigger Unknown command.
+    app.input
+        .set_text("/var/folders/42/tmp/rex-clipboard-missing.png");
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(
+        app.toast
+            .as_ref()
+            .is_none_or(|t| !t.text.contains("Unknown command")),
+        "absolute path misparsed as slash command: {:?}",
+        app.toast
+    );
+    let actions2 = app.take_actions();
+    assert!(
+        actions2
+            .iter()
+            .any(|a| matches!(a, TuiAction::Submit { .. })),
+        "absolute path should submit as prompt"
+    );
 }
