@@ -250,14 +250,18 @@ fn tokenize_paste_segments(s: &str) -> Vec<(&str, bool)> {
             if quote != 0 {
                 if b == quote {
                     quote = 0;
+                    i += 1;
                 } else if b == b'\\' && quote == b'"' && i + 1 < bytes.len() {
                     i += 1;
+                    i += s[i..].chars().next().map_or(1, char::len_utf8);
+                } else {
+                    i += s[i..].chars().next().map_or(1, char::len_utf8);
                 }
-                i += 1;
                 continue;
             }
             if b == b'\\' && i + 1 < bytes.len() {
-                i += 2;
+                i += 1;
+                i += s[i..].chars().next().map_or(1, char::len_utf8);
                 continue;
             }
             if b == b'\'' || b == b'"' {
@@ -268,7 +272,7 @@ fn tokenize_paste_segments(s: &str) -> Vec<(&str, bool)> {
             if matches!(b, b' ' | b'\t' | b'\n') {
                 break;
             }
-            i += 1;
+            i += s[i..].chars().next().map_or(1, char::len_utf8);
         }
         tokens.push((&s[start..i], false));
     }
@@ -287,7 +291,7 @@ fn normalize_local_image_candidate(raw: &str) -> Option<PathBuf> {
     } else {
         s = unescape_shell_path(&s);
     }
-    if s.len() >= 7 && s[..7].eq_ignore_ascii_case("file://") {
+    if s.len() >= 7 && s.as_bytes()[..7].eq_ignore_ascii_case(b"file://") {
         let rest = &s[7..];
         let path_part = rest.strip_prefix("localhost").unwrap_or(rest);
         s = percent_decode(path_part);
@@ -585,5 +589,21 @@ mod tests {
         assert_eq!(extracted.attached.len(), 1);
         assert_eq!(extracted.rewritten, " [Image #1] ");
         assert_eq!(extracted.attached[0].image.media_type, "image/png");
+    }
+
+    #[test]
+    fn multibyte_utf8_paste_does_not_panic() {
+        // Multi-byte UTF-8 where byte index 7 falls inside a CJK character or emoji,
+        // plus backslash before CJK inside and outside quotes.
+        for sample in [
+            "你好世界",
+            "测试一下粘贴中文",
+            "😀🎉🚀✨",
+            r"路径\中文\测试",
+            r#""带引号\中文测试""#,
+            "先来一段中文 然后再贴一段英文 hello world",
+        ] {
+            assert!(extract_pasted_images(sample, true, |_| "[Image #1]".into()).is_none());
+        }
     }
 }
