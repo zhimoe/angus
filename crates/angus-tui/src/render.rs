@@ -1986,13 +1986,34 @@ fn shortcut_line(width: usize, parts: &[&str]) -> String {
     out
 }
 
+fn effective_effort(app: &App) -> Option<&str> {
+    if let Some(eff) = app.session.meta.effort.as_deref() {
+        let trimmed = eff.trim();
+        return if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("off") {
+            None
+        } else {
+            Some(trimmed)
+        };
+    }
+    let choice = app.models.iter().find(|c| {
+        c.provider == app.session.meta.provider && c.model.id == app.session.meta.model
+    })?;
+    if choice.model.supported_efforts.is_empty() {
+        return None;
+    }
+    choice
+        .model
+        .supported_efforts
+        .iter()
+        .find(|e| e.eq_ignore_ascii_case("medium"))
+        .or_else(|| choice.model.supported_efforts.first())
+        .map(String::as_str)
+}
+
 fn welcome_lines(app: &App, width: usize, height: usize) -> Vec<Line<'static>> {
     let meta = &app.session.meta;
     let mut model = format!("{}/{}", meta.provider, meta.model);
-    if let Some(effort) = meta.effort.as_deref()
-        && !effort.is_empty()
-        && effort != "off"
-    {
+    if let Some(effort) = effective_effort(app) {
         model.push(':');
         model.push_str(effort);
     }
@@ -3241,13 +3262,17 @@ fn render_input(
     let empty = app.input.text.is_empty();
     if empty {
         let placeholder = if app.running {
-            "Steer the running turn…  (Tab queues a follow-up)"
-        } else if text_w >= 38 {
-            "Describe a task or type / for commands"
-        } else if text_w >= 17 {
-            "Ask Angus or type /"
+            if text_w >= 38 {
+                "Type to steer · Tab queues follow-up"
+            } else {
+                "Type to steer…"
+            }
+        } else if text_w >= 58 {
+            "Ask anything · / commands · @file · !shell · Ctrl+J newline"
+        } else if text_w >= 26 {
+            "Ask anything · / commands"
         } else {
-            "Ask Angus…"
+            "Ask anything…"
         };
         let p = Paragraph::new(Line::from(Span::styled(
             truncate_width(placeholder, text_w),
@@ -3301,16 +3326,7 @@ fn render_input(
 fn render_hint(frame: &mut Frame, app: &App, rect: Rect) {
     let w = rect.width as usize;
     let text = if !app.slash_suggestions().is_empty() {
-        shortcut_line(
-            w,
-            &[
-                "↑↓ choose",
-                "Tab complete",
-                "Enter run",
-                "Esc dismiss",
-                "Ctrl+P palette",
-            ],
-        )
+        shortcut_line(w, &["↑↓ select", "Tab complete", "Enter run", "Esc close"])
     } else if !app.scroll.follow {
         format!(
             "Scrolled {} / {} · PgDn to follow",
@@ -3322,10 +3338,9 @@ fn render_hint(frame: &mut Frame, app: &App, rect: Rect) {
             &[
                 "Enter steer",
                 "Tab queue",
-                "Esc cancel",
+                "Esc stop",
                 "Ctrl+O details",
                 "Ctrl+T thinking",
-                "F1 help",
             ],
         )
     } else {
@@ -3333,11 +3348,10 @@ fn render_hint(frame: &mut Frame, app: &App, rect: Rect) {
             w,
             &[
                 "Enter send",
-                "Shift+Enter / \\+Enter newline",
-                "/ commands",
-                "Ctrl+O expand",
+                "Ctrl+J newline",
                 "Shift+Tab mode",
-                "F1 help",
+                "Ctrl+O expand",
+                "/help",
             ],
         )
     };
@@ -3387,14 +3401,14 @@ fn status_sep() -> Span<'static> {
 
 fn status_left(app: &App, cwd_width: Option<usize>, with_branch: bool) -> Vec<Span<'static>> {
     let mut spans = vec![Span::styled(
-        format!("▸ {}", Theme::mode_label(app.session.meta.mode)),
+        format!("▪ {}", Theme::mode_label(app.session.meta.mode)),
         Theme::mode_style(app.session.meta.mode),
     )];
     if !app.session.meta.model.is_empty() {
         spans.push(status_sep());
-        let label = match app.session.meta.effort.as_deref() {
-            Some(eff) if !eff.is_empty() => format!("{}:{eff}", app.session.meta.model),
-            _ => app.session.meta.model.clone(),
+        let label = match effective_effort(app) {
+            Some(eff) => format!("{}:{eff}", app.session.meta.model),
+            None => app.session.meta.model.clone(),
         };
         spans.push(Span::styled(
             sanitize_text(&label),
@@ -3416,6 +3430,15 @@ fn status_left(app: &App, cwd_width: Option<usize>, with_branch: bool) -> Vec<Sp
                 ));
             }
         }
+        if let Some(goal) = &app.session.active_goal
+            && goal.status == GoalStatus::Running
+        {
+            spans.push(status_sep());
+            spans.push(Span::styled(
+                format!("goal {}/{}", goal.cycle.max(1), goal.max_cycles),
+                Style::new().fg(Theme::CYAN),
+            ));
+        }
         let running_subs = app
             .session
             .items
@@ -3429,15 +3452,6 @@ fn status_left(app: &App, cwd_width: Option<usize>, with_branch: bool) -> Vec<Sp
             spans.push(status_sep());
             spans.push(Span::styled(
                 format!("{running_subs} sub"),
-                Style::new().fg(Theme::CYAN),
-            ));
-        }
-        if let Some(goal) = &app.session.active_goal
-            && goal.status == GoalStatus::Running
-        {
-            spans.push(status_sep());
-            spans.push(Span::styled(
-                format!("goal {}/{}", goal.cycle.max(1), goal.max_cycles),
                 Style::new().fg(Theme::CYAN),
             ));
         }

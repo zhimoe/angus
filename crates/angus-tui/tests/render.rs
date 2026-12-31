@@ -222,7 +222,7 @@ fn renders_transcript_header_sidebar_and_toggles_details() {
         "sidebar should default off: {text}"
     );
     assert!(
-        text.contains("▸ auto · claude-opus-5-5 · /tmp/project (main)"),
+        text.contains("▪ auto · claude-opus-5-5 · /tmp/project (main)"),
         "{text}"
     );
     assert!(
@@ -930,20 +930,61 @@ fn statusline_degrades_without_overflow() {
                 "width {width}: line overflow: {line}"
             );
         }
-        assert!(text.contains("▸ auto"), "width {width}: {text}");
+        assert!(text.contains("▪ auto"), "width {width}: {text}");
         assert!(text.contains("claude-opus-5-5"), "width {width}: {text}");
         if width >= 60 {
             assert!(text.contains("ctx 12%"), "width {width}: {text}");
         }
         let footer = text
             .lines()
-            .find(|line| line.contains("▸ auto"))
+            .find(|line| line.contains("▪ auto"))
             .unwrap_or("");
         assert!(
             !footer.contains('$'),
             "width {width}: cost must not appear in statusline: {footer}"
         );
     }
+
+    // Reasoning models with supported_efforts show default `:medium`, explicit `:high`, and hide `:off`.
+    let mut snap = snapshot_with(vec![], vec![], false);
+    snap.meta.provider = "deepseek".into();
+    snap.meta.model = "deepseek-flash".into();
+    snap.meta.effort = None;
+    let mut info = ModelInfo::simple("deepseek-flash", 1_000_000);
+    info.supports_reasoning = true;
+    info.supported_efforts = vec!["low".into(), "medium".into(), "high".into()];
+    let models = ModelsResponse {
+        providers: vec![ProviderModels {
+            default_model: Some("deepseek-flash".into()),
+            id: "deepseek".into(),
+            kind: "openai".into(),
+            models: vec![info],
+        }],
+        default_provider: Some("deepseek".into()),
+        default_model: Some("deepseek-flash".into()),
+    };
+    let mut app = App::new(snap, models, TuiOptions::default());
+    let mut terminal = Terminal::new(TestBackend::new(110, 24)).unwrap();
+    let mut cache = RenderCache::new();
+    let default_text = render(&mut app, &mut terminal, &mut cache);
+    assert!(
+        default_text.contains("▪ auto · deepseek-flash:medium"),
+        "expected default effort in statusline:\n{default_text}"
+    );
+    app.session.meta.effort = Some("high".into());
+    app.dirty = true;
+    let high_text = render(&mut app, &mut terminal, &mut cache);
+    assert!(
+        high_text.contains("▪ auto · deepseek-flash:high"),
+        "expected explicit effort in statusline:\n{high_text}"
+    );
+    app.session.meta.effort = Some("off".into());
+    app.dirty = true;
+    let off_text = render(&mut app, &mut terminal, &mut cache);
+    assert!(
+        off_text.contains("▪ auto · deepseek-flash ·") && !off_text.contains(":off"),
+        "effort=off should not display :off:\n{off_text}"
+    );
 }
 
 #[test]

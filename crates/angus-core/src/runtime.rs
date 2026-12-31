@@ -1071,15 +1071,16 @@ impl AgentRuntime {
                 }
             }
         };
-        self.inner.providers.resolve_model(&provider, &model)?;
+        let model_info = self.inner.providers.resolve_model(&provider, &model)?;
         let mode = req.mode.unwrap_or(self.inner.config.permissions.mode);
         let now = now_ms();
-        let default_effort = self
+        let configured_effort = self
             .inner
             .config
             .providers
             .get(&provider)
             .and_then(|p| p.effort.clone());
+        let default_effort = default_effort_for_model(configured_effort, &model_info);
         let meta = SessionMeta {
             id: SessionId::new(),
             title: req.title.unwrap_or_default(),
@@ -3194,10 +3195,29 @@ async fn handle_command(
                     )));
                 }
                 let info = shared.inner.providers.resolve_model(&provider, &model)?;
+                let configured_effort = shared
+                    .inner
+                    .config
+                    .providers
+                    .get(&provider)
+                    .and_then(|p| p.effort.clone());
+                let mut effort_changed: Option<Option<String>> = None;
                 shared
                     .update_meta(|m| {
                         m.provider = provider.clone();
                         m.model = model.clone();
+                        let next_effort =
+                            if info.supports_reasoning || !info.supported_efforts.is_empty() {
+                                m.effort.clone().or_else(|| {
+                                    default_effort_for_model(configured_effort.clone(), &info)
+                                })
+                            } else {
+                                None
+                            };
+                        if next_effort != m.effort {
+                            m.effort = next_effort.clone();
+                            effort_changed = Some(next_effort);
+                        }
                     })
                     .await?;
                 {
@@ -3205,6 +3225,9 @@ async fn handle_command(
                     st.context.context_window = info.context_window;
                     st.context_from_provider = false;
                     st.reported_context_tokens = 0;
+                }
+                if let Some(effort) = effort_changed {
+                    shared.emit(current_turn(active), EventPayload::EffortChanged { effort });
                 }
                 shared.emit(
                     current_turn(active),
@@ -3890,4 +3913,26 @@ async fn rewind_session(
         message: format!("Rewound conversation and restored {} file(s). Unchanged shell side effects are not reverted.", outcome.restored_files),
     });
     Ok(shared.snapshot())
+}
+
+fn default_effort_for_model(configured: Option<String>, info: &ModelInfo) -> Option<String> {
+    if let Some(eff) = configured
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(eff.to_string());
+    }
+    if info.supports_reasoning || !info.supported_efforts.is_empty() {
+        if info.supported_efforts.is_empty()
+            || info
+                .supported_efforts
+                .iter()
+                .any(|e| e.eq_ignore_ascii_case("medium"))
+        {
+            return Some("medium".into());
+        }
+        return info.supported_efforts.first().cloned();
+    }
+    None
 }
