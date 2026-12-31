@@ -1,10 +1,10 @@
 //! CLI and local TUI share the same user-only connection wizard.
 use super::{Cli, LoginArgs};
 use angus_core::auth::{auth_file_path, load_auth_store, mask_secret, remove_credential};
-use angus_core::catalog::{PRESETS, endpoint, is_local};
+use angus_core::catalog::{endpoint, is_local, primary_login_presets};
 use angus_core::config::{
     ProviderConfigUpdate, ProviderKind, RuntimeConfig, persist_connection, set_user_default,
-    user_config_path,
+    user_config_path, validate_user_config_file,
 };
 use angus_core::provider::{
     GeminiConfig, GeminiProvider, ModelProvider, OpenAiChatConfig, OpenAiChatProvider,
@@ -287,10 +287,11 @@ pub(crate) fn login(cli: &Cli, args: LoginArgs, onboard: bool) -> Result<(String
     let tty = input.is_terminal();
     let mut reader = input.lock();
     let mut out = io::stdout();
-    wizard(
+    wizard_with_editor(
         cli,
         args,
         onboard,
+        tty,
         tty,
         &mut |label, secret| {
             if secret && tty {
@@ -300,6 +301,7 @@ pub(crate) fn login(cli: &Cli, args: LoginArgs, onboard: bool) -> Result<(String
             }
         },
         &mut io::stdout(),
+        &mut default_open_editor,
     )
 }
 
@@ -311,11 +313,43 @@ pub(crate) fn wizard(
     ask: &mut angus_tui::Prompt<'_>,
     out: &mut impl Write,
 ) -> Result<(String, String), String> {
+    wizard_with_editor(
+        cli,
+        args,
+        onboard,
+        tty,
+        false,
+        ask,
+        out,
+        &mut default_open_editor,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn wizard_with_editor(
+    cli: &Cli,
+    args: LoginArgs,
+    onboard: bool,
+    tty: bool,
+    allow_editor: bool,
+    ask: &mut angus_tui::Prompt<'_>,
+    out: &mut impl Write,
+    open_editor: &mut dyn FnMut(&Path) -> Result<(), String>,
+) -> Result<(String, String), String> {
     let target = args.target;
     if args.api_key_stdin && (target.is_none() || cli.api_key.is_some()) {
         return Err("--api-key-stdin requires a provider and conflicts with --api-key".into());
     }
+    let primary = primary_login_presets();
+    let other_idx = primary.len() + 1;
     let id = match target {
+        Some(id) if matches!(id.trim().to_ascii_lowercase().as_str(), "other" | "custom") => {
+            if tty {
+                ask("Provider ID", false)?
+            } else {
+                return Err("custom provider ID required in non-interactive mode".into());
+            }
+        }
         Some(id) => id,
         None if tty => {
             let mut menu = if onboard {
@@ -323,27 +357,31 @@ pub(crate) fn wizard(
             } else {
                 String::from("Connect a provider\n")
             };
-            for (i, p) in PRESETS.iter().enumerate() {
+            for (i, p) in primary.iter().enumerate() {
                 menu.push_str(&format!("  [{}] {}\n", i + 1, p.label));
             }
-            menu.push_str("  [c] Custom provider\n");
+            menu.push_str(&format!("  [{other_idx}] Other (custom provider)\n"));
             if onboard {
                 menu.push_str("  [m] Offline demo\n");
             }
             menu.push_str("Provider [1]");
             let choice = ask(&menu, false)?;
-            match choice.as_str() {
-                "" => PRESETS[0].id.into(),
+            match choice.trim().to_ascii_lowercase().as_str() {
+                "" => primary[0].id.into(),
                 "m" | "mock" if onboard => return Ok(("mock".into(), "mock-demo".into())),
-                "c" | "custom" => ask("Provider ID", false)?,
+                "other" | "c" | "custom" => ask("Provider ID", false)?,
                 _ => {
-                    if let Ok(n) = choice.parse::<usize>() {
-                        PRESETS
-                            .get(n.saturating_sub(1))
-                            .filter(|_| n > 0)
-                            .ok_or("invalid selection")?
-                            .id
-                            .into()
+                    if let Ok(n) = choice.trim().parse::<usize>() {
+                        if n == other_idx {
+                            ask("Provider ID", false)?
+                        } else {
+                            primary
+                                .get(n.saturating_sub(1))
+                                .filter(|_| n > 0)
+                                .ok_or("invalid selection")?
+                                .id
+                                .into()
+                        }
                     } else {
                         choice
                     }
@@ -510,8 +548,9 @@ pub(crate) fn wizard(
         effort: effort.clone(),
         set_default: args.set_default,
     };
+    let config_path = user_config_path(cli.config.as_deref().map(Path::new));
     let set_default = persist_connection(
-        &user_config_path(cli.config.as_deref().map(Path::new)),
+        &config_path,
         &update,
         key.as_deref(),
         edit,
@@ -533,6 +572,16 @@ pub(crate) fn wizard(
     }
     if set_default {
         writeln!(out, "  default:  {id}/{model}").ok();
+    }
+    if allow_editor && tty && angus_core::catalog::preset(&id).is_none() {
+        let prompt = format!(
+            "Open {} in editor to customize model fields (context_window, max_output_tokens, models, headers, thinking)? [y/N]",
+            config_path.display()
+        );
+        let ans = ask(&prompt, false)?;
+        if matches!(ans.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+            edit_config_with_validation(&config_path, ask, out, open_editor)?;
+        }
     }
     Ok((id, model))
 }
@@ -716,17 +765,123 @@ pub(crate) fn run_logout(provider: Option<&str>, config_file: Option<&str>) -> R
 
 fn prompt_wire_format(ask: &mut angus_tui::Prompt<'_>) -> Result<ProviderKind, String> {
     let answer = ask(
-        "Protocol\n[1] OpenAI Chat Completions\n[2] Anthropic Messages\n[3] Gemini\nFormat [1]",
+        "Protocol\n  [1] OpenAI Chat Completions (openai_chat)\n  [2] OpenAI Responses (openai_responses)\n  [3] Anthropic Messages (anthropic)\n  [4] Google Gemini (gemini)\nFormat [1]",
         false,
     )?;
-    match answer.trim() {
-        "" | "1" => Ok(ProviderKind::OpenAiChat),
-        "2" => Ok(ProviderKind::Anthropic),
-        "3" => Ok(ProviderKind::Gemini),
+    match answer.trim().to_ascii_lowercase().as_str() {
+        "" | "1" | "openai-completions" => Ok(ProviderKind::OpenAiChat),
+        "2" | "openai-responses" => Ok(ProviderKind::OpenAiResponses),
+        "3" | "anthropic-messages" => Ok(ProviderKind::Anthropic),
+        "4" | "google-generative-ai" => Ok(ProviderKind::Gemini),
         other => ProviderKind::parse(other).ok_or_else(|| {
             format!("unknown message format `{other}` (use openai_chat, openai_responses, anthropic, or gemini)")
         }),
     }
+}
+
+fn edit_config_with_validation(
+    path: &Path,
+    ask: &mut angus_tui::Prompt<'_>,
+    out: &mut impl Write,
+    open_editor: &mut dyn FnMut(&Path) -> Result<(), String>,
+) -> Result<(), String> {
+    let backup = std::fs::read(path).ok();
+    loop {
+        if let Err(err) = open_editor(path) {
+            writeln!(out, "Editor exited with error: {err}").ok();
+        }
+        match validate_user_config_file(path) {
+            Ok(()) => {
+                writeln!(out, "Validated {}", path.display()).ok();
+                return Ok(());
+            }
+            Err(err) => {
+                let choice = ask(
+                    &format!(
+                        "Validation failed for {}: {err}\nAction: [r] Re-open editor / [d] Discard & restore snapshot [r]",
+                        path.display()
+                    ),
+                    false,
+                )?;
+                if matches!(
+                    choice.trim().to_ascii_lowercase().as_str(),
+                    "d" | "discard" | "restore" | "n" | "no"
+                ) {
+                    if let Some(bytes) = &backup {
+                        std::fs::write(path, bytes)
+                            .map_err(|e| format!("failed to restore {}: {e}", path.display()))?;
+                    }
+                    writeln!(out, "Restored previous {}", path.display()).ok();
+                    return Ok(());
+                }
+            }
+        }
+    }
+}
+
+fn default_open_editor(path: &Path) -> Result<(), String> {
+    let editor = std::env::var("VISUAL")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            std::env::var("EDITOR")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        })
+        .unwrap_or_else(|| {
+            if cfg!(windows) {
+                "notepad".to_string()
+            } else {
+                "vi".to_string()
+            }
+        });
+    let parts = split_editor_command(&editor)?;
+    let status = std::process::Command::new(&parts[0])
+        .args(&parts[1..])
+        .arg(path)
+        .status()
+        .map_err(|e| format!("failed to launch `{}`: {e}", parts[0]))?;
+    if !status.success() {
+        return Err(format!("editor exited with status {status}"));
+    }
+    Ok(())
+}
+
+fn split_editor_command(raw: &str) -> Result<Vec<String>, String> {
+    let mut args = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut in_arg = false;
+    for ch in raw.trim().chars() {
+        match quote {
+            Some(q) if ch == q => quote = None,
+            Some(_) => cur.push(ch),
+            None if ch == '\'' || ch == '"' => {
+                quote = Some(ch);
+                in_arg = true;
+            }
+            None if ch.is_whitespace() => {
+                if in_arg {
+                    args.push(std::mem::take(&mut cur));
+                    in_arg = false;
+                }
+            }
+            None => {
+                cur.push(ch);
+                in_arg = true;
+            }
+        }
+    }
+    if quote.is_some() {
+        return Err("unterminated quote in editor command".into());
+    }
+    if in_arg {
+        args.push(cur);
+    }
+    if args.is_empty() {
+        return Err("editor command is empty".into());
+    }
+    Ok(args)
 }
 
 fn prompt_line(
@@ -847,5 +1002,64 @@ mod tests {
         assert!(supports_live_models("gemini"));
         assert!(!supports_live_models("anthropic"));
         assert!(!supports_live_models("company"));
+    }
+
+    #[test]
+    fn primary_menu_lists_four_providers_and_other_with_editor_validation_rollback() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.toml");
+        let cli = Cli {
+            config: Some(config.display().to_string()),
+            ..Default::default()
+        };
+        let mut labels = Vec::new();
+        let mut answers = vec![
+            "5",                            // Other (custom provider)
+            "my-proxy",                     // Provider ID
+            "2",                            // OpenAI Responses
+            "https://proxy.example.com/v1", // Base URL
+            "custom-coder",                 // Model ID
+            "",                             // Thinking effort default
+            "sk-proxy-secret",              // API key
+            "y",                            // Open editor
+            "d",                            // Discard invalid edit & restore snapshot
+        ];
+        let mut edit_calls = 0;
+        let (id, model) = wizard_with_editor(
+            &cli,
+            LoginArgs::default(),
+            false,
+            true,
+            true,
+            &mut |label, _secret| {
+                labels.push(label.to_string());
+                Ok(answers.remove(0).to_string())
+            },
+            &mut Vec::new(),
+            &mut |path| {
+                edit_calls += 1;
+                std::fs::write(path, "invalid = [toml").map_err(|e| e.to_string())?;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(id, "my-proxy");
+        assert_eq!(model, "custom-coder");
+        assert_eq!(edit_calls, 1);
+        assert!(labels[0].contains("[4] Anthropic"));
+        assert!(labels[0].contains("[5] Other (custom provider)"));
+        assert!(!labels[0].contains("Qwen"));
+
+        // Snapshot restored valid config.toml with starter fields and no API key.
+        let raw_toml = std::fs::read_to_string(&config).unwrap();
+        assert!(!raw_toml.contains("sk-proxy-secret"));
+        let saved = RuntimeConfig::load_user(Some(&config)).unwrap();
+        let prov = &saved.providers["my-proxy"];
+        assert_eq!(prov.kind, ProviderKind::OpenAiResponses);
+        assert_eq!(prov.base_url, "https://proxy.example.com/v1");
+        assert_eq!(prov.default_model, "custom-coder");
+        assert_eq!(prov.context_window, 128_000);
+        assert_eq!(prov.max_output_tokens, 16_384);
+        assert_eq!(prov.api_key.as_deref(), Some("sk-proxy-secret"));
     }
 }

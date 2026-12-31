@@ -91,8 +91,17 @@ pub const PRESETS: &[ProviderPreset] = &[
     },
 ];
 
+pub const PRIMARY_LOGIN_PRESET_IDS: &[&str] = &["deepseek", "openai", "gemini", "anthropic"];
+
 pub fn preset(id: &str) -> Option<&'static ProviderPreset> {
     PRESETS.iter().find(|p| p.id == id)
+}
+
+pub fn primary_login_presets() -> Vec<&'static ProviderPreset> {
+    PRIMARY_LOGIN_PRESET_IDS
+        .iter()
+        .filter_map(|id| preset(id))
+        .collect()
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]

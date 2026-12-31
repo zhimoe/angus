@@ -1784,6 +1784,27 @@ pub fn persist_connection(
                 }
             }
             entry["models"] = value(models);
+        } else if preset.is_none() && !update.default_model.is_empty() {
+            let mut models = entry
+                .get("models")
+                .and_then(|m| m.as_array())
+                .cloned()
+                .unwrap_or_default();
+            if !models
+                .iter()
+                .any(|m| m.as_str() == Some(update.default_model.as_str()))
+            {
+                models.push(update.default_model.as_str());
+            }
+            entry["models"] = value(models);
+        }
+        if preset.is_none() {
+            if entry.get("context_window").is_none() {
+                entry["context_window"] = value(128_000_i64);
+            }
+            if entry.get("max_output_tokens").is_none() {
+                entry["max_output_tokens"] = value(16_384_i64);
+            }
         }
     }
     if let Some(key) = key {
@@ -1817,6 +1838,16 @@ pub fn persist_connection(
         return Err(err);
     }
     Ok(set_default)
+}
+
+/// Strictly validate a user `config.toml` file after manual/editor changes.
+pub fn validate_user_config_file(path: &Path) -> Result<(), ConfigError> {
+    let raw = std::fs::read_to_string(path)
+        .map_err(|e| ConfigError::Io(format!("{}: {e}", path.display())))?;
+    let _: toml_edit::DocumentMut = raw
+        .parse()
+        .map_err(|e| ConfigError::Parse(format!("{}: {e}", path.display())))?;
+    RuntimeConfig::load_user(Some(path)).map(|_| ())
 }
 
 #[cfg(test)]
