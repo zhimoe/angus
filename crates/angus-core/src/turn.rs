@@ -616,6 +616,7 @@ async fn run_turn_inner(
     let mut final_text: Option<String> = None;
     let mut web_failures = 0usize;
     let mut tainted = false;
+    let mut search_links = crate::policy::SearchLinks::default();
     let mut loop_guard = LoopGuard::default();
     let mut compact_failures = 0u32;
     let mut overflow_stage = 0u8; // 0=none, 1=pruned(L1), 2=compacted(L2), 3=halved-compacted(L3)
@@ -1294,6 +1295,7 @@ async fn run_turn_inner(
                 outcome.tool_calls,
                 &mut web_failures,
                 &mut tainted,
+                &mut search_links,
                 &mut loop_guard,
             )
             .await;
@@ -2226,6 +2228,7 @@ fn synthetic_failure(name: &str, _status: ItemStatus, message: String) -> ToolOu
             images: Vec::new(),
         },
         mutations: Vec::new(),
+        search_links: Vec::new(),
         tainted: false,
     }
 }
@@ -2475,6 +2478,7 @@ async fn execute_tool_batch(
     calls: Vec<InferredToolCall>,
     web_failures: &mut usize,
     tainted: &mut bool,
+    search_links: &mut crate::policy::SearchLinks,
     loop_guard: &mut LoopGuard,
 ) -> ToolBatchResult {
     let turn_id = control.turn_id.clone();
@@ -2647,6 +2651,12 @@ async fn execute_tool_batch(
         );
         if matches!(decision.decision, Decision::Allow)
             && *tainted
+            && !search_links.allows(
+                policy.mode,
+                &plan.call.name,
+                &plan.call.arguments,
+                explicit_approval,
+            )
             && let Some(taint_reason) = policy.taint_reapproval_reason_with_context(
                 &plan.call.name,
                 &descriptor,
@@ -2705,6 +2715,12 @@ async fn execute_tool_batch(
                 return false;
             }
             if *tainted
+                && !search_links.allows(
+                    policy.mode,
+                    &p.call.name,
+                    &p.call.arguments,
+                    explicit_approval,
+                )
                 && policy
                     .taint_reapproval_reason_with_context(
                         &p.call.name,
@@ -2780,6 +2796,9 @@ async fn execute_tool_batch(
                 && apply_untrusted_framing(&name, desc.effect, &mut outcome)
             {
                 *tainted = true;
+                if name == "web_search" && !outcome.output.is_error {
+                    search_links.record(std::mem::take(&mut outcome.search_links));
+                }
             }
             staged.push((plan, status, outcome, duration_ms));
         }
@@ -2925,6 +2944,12 @@ async fn execute_tool_batch(
         );
         if matches!(decision.decision, Decision::Allow)
             && *tainted
+            && !search_links.allows(
+                policy.mode,
+                &plan.call.name,
+                &plan.call.arguments,
+                explicit_approval,
+            )
             && let Some(taint_reason) = policy.taint_reapproval_reason_with_context(
                 &plan.call.name,
                 &descriptor,
@@ -3209,6 +3234,9 @@ async fn execute_tool_batch(
         crate::redact::redact_tool_outcome(&mut outcome);
         if from_tool && apply_untrusted_framing(&name, descriptor.effect, &mut outcome) {
             *tainted = true;
+            if name == "web_search" && !outcome.output.is_error {
+                search_links.record(std::mem::take(&mut outcome.search_links));
+            }
         }
         let text = outcome.output.content.clone();
         let is_err = outcome.output.is_error;

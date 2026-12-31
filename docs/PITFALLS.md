@@ -17,6 +17,7 @@
 - **污点（Taint）追踪与 `<untrusted-data>` 边界**：
   - `web_fetch`、`web_search` 与外部 MCP 输出必须经 `frame_untrusted_data` 包裹并转义内部 `</untrusted-data>` 闭合标签，同时标记当前回合为 tainted。
   - 回合被污点标记后，`auto`/`accept-edits` 模式下外发网络、变更型外部工具及具网络出口/敏感环境变量风险的 Shell 必须重审；`web_search` 与沙箱内纯本地测试命令（如 `cargo test`/`git status`）或 `sandbox.network = false` 的非敏感本地命令不额外阻塞。
+  - 默认模式下，本轮内置搜索返回的 HTTPS 原链接（无查询串、片段、凭据或显式端口）可免污点重审。所有候选必须命中，显式策略和网络检查仍生效。链接不授予整站权限。
   - `web_fetch` 会话持续授权按公开 HTTPS **origin** 作用域隔离（带自定义 header/认证/非 GET-HEAD/私网主机退回精确签名）。
 - **流式凭据脱敏防跨块泄漏**：绝不能对单个 SSE delta 做无状态正则替换（秘钥会被拆成 `"sk-"` + `"..."` 逃逸）。[redact.rs](../crates/angus-core/src/redact.rs) 的 `StreamRedactor` 为思考流与正文流各自维护有界尾缓冲，超过 `16 KiB` 触发熔断输出 `[REDACTED]`，同时自动注册配置中的字面 API Key。
 - **项目配置也是执行入口**：未信任项目中的命令 Hook、本地 stdio MCP 和新增/重指向 provider 连接配置默认禁用；信任记录绑定规范化工作区路径与 `.angus/config.toml` SHA-256 摘要，配置变更后必须重新授权（`angus trust` 或 `--trust-project`）。

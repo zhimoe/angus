@@ -153,6 +153,8 @@ pub struct FileMutationData {
 
 #[derive(Clone, Debug)]
 pub struct ToolOutcome {
+    /// Structured result URLs, never inferred from rendered text.
+    pub search_links: Vec<String>,
     pub output: ToolOutput,
     pub mutations: Vec<FileMutationData>,
     /// Dynamic taint flag propagated from nested executions (such as subagents).
@@ -169,6 +171,7 @@ impl ToolOutcome {
                 images: Vec::new(),
             },
             mutations: Vec::new(),
+            search_links: Vec::new(),
             tainted: false,
         }
     }
@@ -182,6 +185,7 @@ impl ToolOutcome {
                 images: Vec::new(),
             },
             mutations: Vec::new(),
+            search_links: Vec::new(),
             tainted: false,
         }
     }

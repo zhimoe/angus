@@ -332,6 +332,7 @@ impl Tool for ShellTool {
                     images: Vec::new(),
                 },
                 mutations: Vec::new(),
+                search_links: Vec::new(),
                 tainted: false,
             });
         }
@@ -414,6 +415,7 @@ impl Tool for ShellTool {
                 images: Vec::new(),
             },
             mutations: Vec::new(),
+            search_links: Vec::new(),
             tainted: false,
         })
     }

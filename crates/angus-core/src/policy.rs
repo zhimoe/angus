@@ -1056,6 +1056,95 @@ pub fn browser_origin(args: &Value) -> Option<String> {
     }
 }
 
+/// Exact, turn-local result links. Never promote these to session origins.
+#[derive(Default)]
+pub(crate) struct SearchLinks(std::collections::HashSet<String>);
+
+impl SearchLinks {
+    pub(crate) fn record(&mut self, links: Vec<String>) {
+        for link in links {
+            if self.0.len() >= 256 {
+                break;
+            }
+            if link.len() <= 2048
+                && link.starts_with("https://")
+                && !link.contains(['?', '#', '@', '\\'])
+                && !link.chars().any(|c| c.is_control() || c.is_whitespace())
+                && !link[8..]
+                    .split('/')
+                    .next()
+                    .unwrap_or_default()
+                    .contains(':')
+                && parse_single_public_https_origin(&link).is_some()
+            {
+                self.0.insert(link);
+            }
+        }
+    }
+
+    pub(crate) fn allows(
+        &self,
+        mode: PermissionMode,
+        tool: &str,
+        args: &Value,
+        explicit: bool,
+    ) -> bool {
+        if explicit || mode != PermissionMode::Default || tool != "web_fetch" {
+            return false;
+        }
+        let Some(fields) = args.as_object() else {
+            return false;
+        };
+        if fields.keys().any(|k| {
+            !matches!(
+                k.as_str(),
+                "url"
+                    | "urls"
+                    | "select"
+                    | "response_type"
+                    | "responseType"
+                    | "max_chars"
+                    | "maxChars"
+                    | "timeout_ms"
+                    | "timeoutMs"
+            )
+        }) {
+            return false;
+        }
+        let mut seen = false;
+        for value in args.get("url").into_iter().chain(
+            args.get("urls")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten(),
+        ) {
+            let Some(url) = value.as_str() else {
+                return false;
+            };
+            if !self.0.contains(url) {
+                return false;
+            }
+            seen = true;
+        }
+        seen
+    }
+}
+
+#[test]
+fn search_links_require_exact_safe_targets() {
+    let mut links = SearchLinks::default();
+    let url = "https://docs.example.org/guide";
+    let query = "https://docs.example.org/guide?secret=x";
+    links.record(vec![url.into(), query.into()]);
+    let allowed = |args| links.allows(PermissionMode::Default, "web_fetch", &args, false);
+    assert!(allowed(serde_json::json!({"url":url})));
+    assert!(!allowed(serde_json::json!({"url":url,"headers":{}})));
+    assert!(!allowed(serde_json::json!({"urls":[url,query]})));
+    assert!(!allowed(
+        serde_json::json!({"url":"https://docs.example.org/other"})
+    ));
+}
+
 fn parse_single_public_https_origin(raw_url: &str) -> Option<String> {
     let trimmed = raw_url.trim();
     if trimmed.is_empty() {

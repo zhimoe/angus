@@ -861,10 +861,9 @@ async fn execute_search_with_endpoint(
             out.push_str(&format!("\n   {}", item.snippet));
         }
     }
-    Ok(ToolOutcome::ok(
-        out,
-        pres.with_summary(format!("{} results", results.len())),
-    ))
+    let mut outcome = ToolOutcome::ok(out, pres.with_summary(format!("{} results", results.len())));
+    outcome.search_links = results.into_iter().map(|item| item.url).collect();
+    Ok(outcome)
 }
 
 pub(crate) fn parse_search_results(
@@ -1466,6 +1465,7 @@ mod tests {
                 .content
                 .contains("[Tokio Async Runtime](https://tokio.rs)")
         );
+        assert_eq!(out.search_links, ["https://tokio.rs"]);
         assert!(out.output.content.contains("Asynchronous Rust runtime."));
     }
 
